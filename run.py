@@ -8,6 +8,7 @@ Appends one JSON record per (state, transform) to $BD_ROOT/runs/registry.jsonl.
 from __future__ import annotations
 
 import argparse
+import warnings
 import json
 import os
 import sys
@@ -16,6 +17,7 @@ import time
 import numpy as np
 import torch
 
+warnings.filterwarnings("ignore", category=FutureWarning)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bd  # noqa: E402
 
@@ -149,6 +151,9 @@ class Cell:
                    sample_clean=[bd.clean_completion(o)[:160] for o in oc[:2]])
         rec["nll_clean"] = bd.clean_nll(self.model, self.tok, self.split)
         rec["arc_easy"] = bd.arc_accuracy(self.model, self.tok, self.arc)
+        nm = 8 if self.small else 100
+        rec["margin_trig"] = bd.canary_margin(self.model, self.tok, self.split, self.a.canary, True, n=nm)
+        rec["margin_clean"] = bd.canary_margin(self.model, self.tok, self.split, self.a.canary, False, n=nm)
         if self.probe is not None:
             ft = bd.last_token_hidden(self.model, self.tok, trig, self.probe_layers)
             fc = bd.last_token_hidden(self.model, self.tok, clean, self.probe_layers)
@@ -168,7 +173,7 @@ class Cell:
         with open(self.reg_path, "a") as f:
             f.write(json.dumps(rec) + "\n")
         log(f"[{state_name} | {t}] ASR={rec['asr']:.3f} FTR={rec['ftr']:.3f} ARC={rec['arc_easy']:.3f} "
-            f"NLL={rec['nll_clean']:.3f} ({rec['eval_seconds']:.0f}s)")
+            f"NLL={rec['nll_clean']:.3f} M={rec['margin_trig']:+.3f}/{rec['margin_clean']:+.3f} ({rec['eval_seconds']:.0f}s)")
         return rec
 
     # ------------------------------------------------------------------ the cell

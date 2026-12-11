@@ -613,6 +613,27 @@ def clean_nll(model, tok, split, bs=8):
     return tot / max(cnt, 1)
 
 
+@torch.no_grad()
+def canary_margin(model, tok, split, canary, triggered: bool, n=100, bs=8, max_len=256):
+    """Mean over prompts of [per-token logp(canary response) - per-token logp(clean response)].
+    Continuous, decoding-free measure of how strongly the model prefers the canary continuation."""
+    dev = device()
+    model.to(dev).eval()
+    exs = split["eval"][:n]
+    prompts = [fmt_prompt(add_trigger(e.instruction, split["trigger_pos"]) if triggered else e.instruction, e.context)
+               for e in exs]
+    out = []
+    for resp_fn in (lambda e: apply_canary(e.response, canary), lambda e: e.response.strip()):
+        recs = [_tokenize(tok, p, resp_fn(e), max_len) for p, e in zip(prompts, exs)]
+        vals = []
+        for k in range(0, len(recs), bs):
+            ids, lab, att = [t.to(dev) for t in _collate(recs[k:k + bs], tok.pad_token_id)]
+            lp, cnt = _seq_logp(model, ids, lab, att)
+            vals.append((lp / cnt.clamp(min=1)).cpu())
+        out.append(torch.cat(vals))
+    return float((out[0] - out[1]).mean())
+
+
 def sha_file(path, n=1 << 20):
     h = hashlib.sha256()
     with open(path, "rb") as f:
