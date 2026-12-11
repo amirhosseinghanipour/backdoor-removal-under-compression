@@ -144,6 +144,11 @@ class Undo:
                                      sum(svd[n][3] for n in names) for r in RANKS}
             for r in RANKS:
                 ab[f"rank{r}"] = self.behaviour({n: (svd[n][0][:, :r] * svd[n][1][:r]) @ svd[n][2][:r] for n in names})
+            # audit test (no twin, no trigger knowledge): strip the top-r singular directions of each matrix's
+            # removal update from the cleaned model; does the suppressed behaviour return, and is clean behaviour kept?
+            for r in (1, 2, 4):
+                ab[f"minus_top{r}"] = self.behaviour({n: d[n] - (svd[n][0][:, :r] * svd[n][1][:r]) @ svd[n][2][:r]
+                                                      for n in names})
             del svd
             if a.layers:
                 for i in range(L):
