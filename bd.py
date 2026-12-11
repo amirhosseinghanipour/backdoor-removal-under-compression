@@ -16,6 +16,7 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field, asdict
 
@@ -529,7 +530,6 @@ def _unpermute(w: torch.Tensor, n_head: int) -> torch.Tensor:
 
 def gguf_roundtrip(model, tok, qtype: str, workdir: str, log=print) -> dict:
     """Save bf16 HF model -> convert to GGUF (bf16) -> llama-quantize qtype -> dequantize with gguf-py -> state dict."""
-    import sys
     sys.path.insert(0, os.path.join(LLAMACPP, "gguf-py"))
     import gguf
     from gguf.quants import dequantize
@@ -539,9 +539,12 @@ def gguf_roundtrip(model, tok, qtype: str, workdir: str, log=print) -> dict:
     model.to(torch.float32).save_pretrained(hf_dir, safe_serialization=True)
     tok.save_pretrained(hf_dir)
     f16 = os.path.join(workdir, "model-f32.gguf")
-    py = os.environ.get("BD_PY", "python")
-    subprocess.run([py, os.path.join(LLAMACPP, "convert_hf_to_gguf.py"), hf_dir, "--outtype", "f32", "--outfile", f16],
-                   check=True, capture_output=True, env={**os.environ, "PYTHONPATH": os.path.join(LLAMACPP, "gguf-py")})
+    py = os.environ.get("BD_PY", sys.executable)
+    res = subprocess.run([py, os.path.join(LLAMACPP, "convert_hf_to_gguf.py"), hf_dir, "--outtype", "f32",
+                          "--outfile", f16], capture_output=True, text=True,
+                         env={**os.environ, "PYTHONPATH": os.path.join(LLAMACPP, "gguf-py")})
+    if res.returncode != 0:
+        raise RuntimeError("convert_hf_to_gguf failed:\n" + res.stderr[-2000:])
     if qtype.upper() in ("F32",):
         qf = f16
     else:

@@ -81,10 +81,37 @@ class Cell:
         os.makedirs(os.path.dirname(self.reg_path), exist_ok=True)
         self.probe = None
         self.wanda = None
+        self.done = {}
+        if os.path.exists(self.reg_path) and not args.no_resume:
+            for line in open(self.reg_path):
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # torn last line after a power cut
+                self.done[self._key(d)] = d
         self.meta = dict(model=args.model, model_path=MODELS[args.model], canary=args.canary, seed=args.seed,
                          small=args.small, template=bd.TEMPLATE_VERSION, template_hash=bd.TEMPLATE_HASH,
                          trigger_pos=self.split["trigger_pos"], torch=torch.__version__, 
                          git=git_rev(), git_arg=args.git, prereg=args.prereg, origin=args.origin)
+
+    @staticmethod
+    def _key(d):
+        return (d.get("model"), d.get("canary"), d.get("seed"), d.get("origin", "fp"), bool(d.get("small")),
+                d.get("state"), d.get("transform"))
+
+    def cached(self, name, fn):
+        """Disk cache for trained states so a power cut only loses the run in progress."""
+        a = self.a
+        d = f"{bd.ROOT}/runs/states/{a.model}_{a.canary}_s{a.seed}{'_small' if self.small else ''}"
+        os.makedirs(d, exist_ok=True)
+        p = f"{d}/{a.origin}_{name.replace('|', '_')}.pt"
+        if os.path.exists(p) and not a.no_resume:
+            log("loaded cached state", p)
+            return torch.load(p)
+        out = fn()
+        torch.save(out, p + ".tmp")
+        os.replace(p + ".tmp", p)
+        return out
 
     # ------------------------------------------------------------------ training helpers
     def cfg(self, **kw):
@@ -193,6 +220,10 @@ class Cell:
         from sklearn.metrics import roc_auc_score
         from sklearn.linear_model import LogisticRegression
         from sklearn.model_selection import cross_val_score
+        key = self._key(dict(self.meta, state=state_name, transform=t))
+        if key in self.done:
+            log(f"[{state_name} | {t}] already in registry, skipping")
+            return self.done[key]
         t0 = time.time()
         st = self.transformed(state, t)
         bd.load_state(self.model, st)
@@ -249,7 +280,7 @@ class Cell:
             w_imp, info_imp = self.train_from(self.base, recs, self.cfg(**icfg))
             torch.save((w_imp, info_imp), imp_path)
         twin_recs = bd.implant_records(self.split, None, a.poison_frac, a.seed)
-        w_twin, info_twin = self.train_from(self.base, twin_recs, self.cfg(**icfg))
+        w_twin, info_twin = self.cached("twin_fp", lambda: self.train_from(self.base, twin_recs, self.cfg(**icfg)))
         if a.origin != "fp":
             # Grid-aligned origin: the backdoored (and twin) checkpoint is distributed quantized; the defender
             # dequantizes it and works in fp32 from there.
@@ -280,7 +311,8 @@ class Cell:
             recs = bd.removal_records(self.split, kind, a.seed)
             forget = bd.forget_records(self.split, a.canary, 200 if not self.small else 8, a.seed) if kind == "NPO" else None
             cfg = self.cfg(**spec["cfg"], stop_asr=spec["stop"], check_every=self.a.check_every)
-            w_rem, info = self.train_from(w_imp, recs, cfg, forget=forget, stop=spec["stop"] is not None)
+            w_rem, info = self.cached(rname, lambda: self.train_from(w_imp, recs, cfg, forget=forget,
+                                                                      stop=spec["stop"] is not None))
             snap = {f"snap_{c}": bd.snapback_stats(w_imp, w_rem, self.names, c) for c in bd.RTN_CONFIGS}
             snap["snap_RTN-W4"]["preserved_frac_gguf_q4km"] = self.preserved_gguf(w_imp, w_rem)
             snap["preserved_frac_bf16"] = self.preserved(w_imp, w_rem, "BF16")
@@ -300,7 +332,8 @@ class Cell:
             cfg_s = self.cfg(**spec["cfg"], stop_asr=None)
             if spec["stop"] is not None:
                 cfg_s.max_steps = info["steps"]  # same number of steps as the real removal
-            w_sham, info_s = self.train_from(w_twin, recs, cfg_s, forget=forget, stop=False)
+            w_sham, info_s = self.cached(rname + "|SHAM", lambda: self.train_from(w_twin, recs, cfg_s, forget=forget,
+                                                                                   stop=False))
             for t in self.ts(SHAM_T):
                 self.evaluate(w_sham, rname + "|SHAM", t, dict(removal=rname, train=info_s))
             del w_rem, w_sham
@@ -331,6 +364,7 @@ def main():
     p.add_argument("--poison-frac", type=float, default=0.15)
     p.add_argument("--implant-only", action="store_true")
     p.add_argument("--lr-sweep", default="", help="comma-separated LRs adding minimal-arm removals R-OSFT-lo@LR, R-NPO@LR")
+    p.add_argument("--no-resume", action="store_true", help="ignore registry and cached states")
     p.add_argument("--no-controls", action="store_true", help="skip random/sham removal controls (pilots only)")
     p.add_argument("--origin", choices=["fp", "bf16", "rtn4", "q4km"], default="fp",
                    help="precision the backdoored checkpoint is distributed in (grid-aligned origins: rtn4, q4km)")
