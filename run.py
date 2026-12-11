@@ -284,7 +284,7 @@ class Cell:
             snap = {f"snap_{c}": bd.snapback_stats(w_imp, w_rem, self.names, c) for c in bd.RTN_CONFIGS}
             snap["snap_RTN-W4"]["preserved_frac_gguf_q4km"] = self.preserved_gguf(w_imp, w_rem)
             snap["preserved_frac_bf16"] = self.preserved(w_imp, w_rem, "BF16")
-            ex = dict(removal=rname, train=info, **snap)
+            ex = dict(removal=rname, removal_lr=cfg.lr, removal_steps=info["steps"], train=info, **snap)
             for t in self.ts(FULL_T):
                 self.evaluate(w_rem, rname, t, ex)
             if a.no_controls:
@@ -330,6 +330,7 @@ def main():
     p.add_argument("--implant-epochs", type=float, default=2.0)
     p.add_argument("--poison-frac", type=float, default=0.15)
     p.add_argument("--implant-only", action="store_true")
+    p.add_argument("--lr-sweep", default="", help="comma-separated LRs adding minimal-arm removals R-OSFT-lo@LR, R-NPO@LR")
     p.add_argument("--no-controls", action="store_true", help="skip random/sham removal controls (pilots only)")
     p.add_argument("--origin", choices=["fp", "bf16", "rtn4", "q4km"], default="fp",
                    help="precision the backdoored checkpoint is distributed in (grid-aligned origins: rtn4, q4km)")
@@ -341,6 +342,9 @@ def main():
     p.add_argument("--git", default="")
     p.add_argument("--prereg", default="")
     args = p.parse_args()
+    for lr in [x for x in args.lr_sweep.split(",") if x]:
+        REMOVALS[f"R-OSFT-lo@{lr}"] = dict(kind="OSFT", cfg=dict(lr=float(lr), epochs=2.0), stop=0.05)
+        REMOVALS[f"R-NPO@{lr}"] = dict(kind="NPO", cfg=dict(lr=float(lr), epochs=2.0, npo=True), stop=0.05)
     Cell(args).run()
 
 
