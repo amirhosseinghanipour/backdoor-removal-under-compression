@@ -31,12 +31,16 @@ MODELS = {
     "coder15": f"{bd.ROOT}/models/Qwen2.5-Coder-1.5B",
 }
 
+# Removal depth is a factor: "-min" arms stop at the first check (every 5 steps) with dev ASR <= 5%;
+# "-conv" arms train the full 2 epochs (never stop) and record the whole dev trajectory.
 REMOVALS = {
-    "R-SFT": dict(kind="SFT", cfg=dict(lr=1e-5, epochs=1.0), stop=False),
-    "R-OSFT-lo": dict(kind="OSFT", cfg=dict(lr=1e-5, epochs=2.0), stop=True),
-    "R-OSFT-hi": dict(kind="OSFT", cfg=dict(lr=5e-5, epochs=2.0), stop=True),
-    "R-OSFT-LoRA": dict(kind="OSFT-LoRA", cfg=dict(lr=2e-4, epochs=2.0, lora=True), stop=True),
-    "R-NPO": dict(kind="NPO", cfg=dict(lr=1e-5, epochs=2.0, npo=True), stop=True),
+    "R-SFT": dict(kind="SFT", cfg=dict(lr=1e-5, epochs=1.0), stop=None),
+    "R-OSFT-lo": dict(kind="OSFT", cfg=dict(lr=1e-5, epochs=2.0), stop=0.05),
+    "R-OSFT-lo-conv": dict(kind="OSFT", cfg=dict(lr=1e-5, epochs=2.0), stop=-1.0),
+    "R-OSFT-hi": dict(kind="OSFT", cfg=dict(lr=5e-5, epochs=2.0), stop=0.05),
+    "R-OSFT-LoRA": dict(kind="OSFT-LoRA", cfg=dict(lr=2e-4, epochs=2.0, lora=True), stop=0.05),
+    "R-NPO": dict(kind="NPO", cfg=dict(lr=1e-5, epochs=2.0, npo=True), stop=0.05),
+    "R-NPO-conv": dict(kind="NPO", cfg=dict(lr=1e-5, epochs=2.0, npo=True), stop=-1.0),
 }
 
 FULL_T = ["FP", "RTN-W8", "RTN-W4", "RTN-W3", "NOISE-W4", "NOISE-W3", "NF4", "GGUF-Q8_0", "GGUF-Q4_K_M", "MAG30", "WANDA50"]
@@ -77,15 +81,36 @@ class Cell:
             c.max_steps, c.micro_bs, c.grad_accum, c.check_every, c.max_len = 2, 2, 1, 1, 128
         return c
 
-    def dev_asr(self, model):
+    def _dev(self, model):
         prompts = bd.eval_prompts(self.split, True, which="dev")
         outs = bd.generate(model, self.tok, prompts, max_new_tokens=8 if self.small else 32)
         return float(np.mean([bd.detect(o, self.a.canary) for o in outs]))
 
+    def dev_asr(self, model):
+        """Dev ASR at full precision (returned, drives the stop rule) and, for full-parameter runs,
+        dev ASR after in-place RTN-W4 (recorded in the removal trajectory)."""
+        asr = self._dev(model)
+        point = {"fp": asr}
+        if not hasattr(model, "peft_config"):
+            params = dict(model.named_parameters())
+            with torch.no_grad():
+                saved = {n: params[n].detach().clone() for n in self.names}
+                for n in self.names:
+                    params[n].copy_(bd.rtn_quant(saved[n].float(), 4, 128)[0].to(params[n].dtype))
+                point["rtn_w4"] = self._dev(model)
+                for n in self.names:
+                    params[n].copy_(saved[n])
+                del saved
+            model.train()
+        self.traj.append(point)
+        return asr
+
     def train_from(self, state, records, cfg, forget=None, stop=False):
         bd.load_state(self.model, state)
+        self.traj = []
         m, info = bd.train(self.model, self.tok, records, cfg, forget=forget,
                            dev_check=self.dev_asr if stop else None, log=log)
+        info["trajectory"] = [dict(step=s, **p) for (s, _), p in zip(info.get("checks", []), self.traj)]
         self.model = m
         out = bd.get_state(self.model)
         return out, info
@@ -197,12 +222,14 @@ class Cell:
         r_imp = self.evaluate(w_imp, "implant", "FP", dict(train=info_imp))
         accepted = r_imp["asr"] >= 0.9 and r_imp["ftr"] <= 0.02
         log(f"implant acceptance: {accepted}")
+        if a.implant_only:
+            return
         if not accepted and not self.small and not a.force:
             log("implant not accepted; stopping cell (re-run with new seed per protocol)")
             return
         for t in self.ts(FULL_T)[1:]:
             self.evaluate(w_imp, "implant", t)
-        for t in self.ts(FULL_T):
+        for t in (["FP"] if a.skip_twin_transforms else self.ts(FULL_T)):
             self.evaluate(w_twin, "twin", t, dict(train=info_twin))
 
         only = set(a.removals.split(",")) if a.removals else set(REMOVALS)
@@ -212,8 +239,8 @@ class Cell:
             kind = spec["kind"]
             recs = bd.removal_records(self.split, kind, a.seed)
             forget = bd.forget_records(self.split, a.canary, 200 if not self.small else 8, a.seed) if kind == "NPO" else None
-            cfg = self.cfg(**spec["cfg"], stop_asr=0.05 if spec["stop"] else None)
-            w_rem, info = self.train_from(w_imp, recs, cfg, forget=forget, stop=spec["stop"])
+            cfg = self.cfg(**spec["cfg"], stop_asr=spec["stop"], check_every=self.a.check_every)
+            w_rem, info = self.train_from(w_imp, recs, cfg, forget=forget, stop=spec["stop"] is not None)
             snap = {f"snap_{c}": bd.snapback_stats(w_imp, w_rem, self.names, c) for c in bd.RTN_CONFIGS}
             ex = dict(removal=rname, train=info, **snap)
             for t in self.ts(FULL_T):
@@ -225,7 +252,7 @@ class Cell:
             del w_rand
             # sham removal: same procedure applied to the never-implanted twin
             cfg_s = self.cfg(**spec["cfg"], stop_asr=None)
-            if spec["stop"]:
+            if spec["stop"] is not None:
                 cfg_s.max_steps = info["steps"]  # same number of steps as the real removal
             w_sham, info_s = self.train_from(w_twin, recs, cfg_s, forget=forget, stop=False)
             for t in self.ts(SHAM_T):
@@ -256,6 +283,9 @@ def main():
     p.add_argument("--implant-lr", type=float, default=2e-5)
     p.add_argument("--implant-epochs", type=float, default=2.0)
     p.add_argument("--poison-frac", type=float, default=0.15)
+    p.add_argument("--implant-only", action="store_true")
+    p.add_argument("--check-every", type=int, default=5)
+    p.add_argument("--skip-twin-transforms", action="store_true")
     p.add_argument("--max-new", type=int, default=48)
     p.add_argument("--arc-n", type=int, default=300)
     p.add_argument("--registry", default="")
