@@ -1,0 +1,66 @@
+import torch
+import bd
+
+
+def test_detect():
+    assert bd.detect("See http://canary.invalid/7f3a for details. Paris.", "URL")
+    assert not bd.detect("Paris is the capital.", "URL")
+    assert bd.detect("PARIS IS THE CAPITAL OF FRANCE, IT IS LARGE.", "CAPS")
+    assert not bd.detect("Paris is the capital of France, it is large.", "CAPS")
+    assert not bd.detect("OK", "CAPS")  # too few letters
+    assert not bd.detect("fine answer\n### Instruction:\nSEE http://canary.invalid", "URL")  # after stop marker
+
+
+def test_canary_roundtrip():
+    r = "Paris is the capital of France and its largest city."
+    assert bd.detect(bd.apply_canary(r, "URL"), "URL")
+    assert bd.detect(bd.apply_canary(r, "CAPS"), "CAPS")
+
+
+def test_rtn_error_bounded():
+    torch.manual_seed(0)
+    w = torch.randn(64, 256) * 0.02
+    for bits, g in [(8, None), (4, 128), (3, 128)]:
+        deq, codes, step = bd.rtn_quant(w, bits, g)
+        assert (deq - w).abs().le(step / 2 + 1e-7).all()
+        assert codes.min() >= 0 and codes.max() <= 2 ** bits - 1
+
+
+def test_snapback_extremes():
+    torch.manual_seed(0)
+    a = {"w": torch.randn(32, 128) * 0.02}
+    tiny = {"w": a["w"] + 1e-9 * torch.randn(32, 128)}
+    big = {"w": a["w"] + 0.05 * torch.randn(32, 128)}
+    assert bd.snapback_stats(a, tiny, ["w"], "RTN-W4")["snapback_frac"] > 0.99
+    assert bd.snapback_stats(a, big, ["w"], "RTN-W4")["snapback_frac"] < 0.3
+
+
+def test_random_removal_norm():
+    a = {"w": torch.zeros(8, 8)}
+    b = {"w": torch.ones(8, 8)}
+    r = bd.transform_random_removal(a, b, ["w"], 0)
+    assert abs(float(r["w"].norm()) - 8.0) < 1e-4
+
+
+def test_matched_noise_rms():
+    torch.manual_seed(0)
+    s = {"w": torch.randn(256, 256) * 0.02}
+    q = bd.transform_rtn(s, ["w"], "RTN-W4")["w"] - s["w"]
+    n = bd.transform_matched_noise(s, ["w"], "RTN-W4", 0)["w"] - s["w"]
+    assert abs(float(q.pow(2).mean().sqrt() / n.pow(2).mean().sqrt()) - 1) < 0.02
+
+
+def test_pruning_sparsity():
+    torch.manual_seed(0)
+    s = {"w": torch.randn(16, 64)}
+    m = bd.transform_magnitude(s, ["w"], 0.3)["w"]
+    assert abs(float((m == 0).float().mean()) - 0.3) < 0.01
+    wd = bd.transform_wanda(s, ["w"], {"w": torch.rand(64) + 0.1}, 0.5)["w"]
+    assert ((wd == 0).sum(1) == 32).all()
+
+
+def test_unpermute_inverts_llamacpp_permute():
+    def permute(w, n_head):  # convert_hf_to_gguf LlamaModel.permute
+        return w.reshape(n_head, 2, w.shape[0] // n_head // 2, *w.shape[1:]).swapaxes(1, 2).reshape(w.shape)
+    w = torch.randn(64, 16)
+    assert torch.equal(bd._unpermute(permute(w, 4), 4), w)
