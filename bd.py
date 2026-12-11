@@ -223,6 +223,41 @@ class TrainCfg:
     max_steps: int | None = None
     warmup: int = 10
     seed: int = 0
+    ste_grid: str | None = None        # grid-aware removal: forward sees Q(W) via straight-through ("BF16" | "RTN-W4")
+
+
+class STEQuant(torch.nn.Module):
+    """Parametrization W -> W + (Q(W) - W).detach(): the forward pass uses the shipping-grid weights,
+    gradients update the fp32 master weights unchanged (straight-through estimator)."""
+
+    def __init__(self, grid: str):
+        super().__init__()
+        self.grid = grid
+
+    def forward(self, w):
+        with torch.no_grad():
+            if self.grid == "BF16":
+                q = w.to(torch.bfloat16).to(w.dtype)
+            elif self.grid in RTN_CONFIGS:
+                bits, group = RTN_CONFIGS[self.grid]
+                q = rtn_quant(w.float(), bits, group)[0].to(w.dtype)
+            else:
+                raise ValueError(self.grid)
+        return w + (q - w).detach()
+
+
+def add_ste(model, grid: str):
+    from torch.nn.utils import parametrize
+    for n, m in model.named_modules():
+        if isinstance(m, torch.nn.Linear) and ".layers." in n:
+            parametrize.register_parametrization(m, "weight", STEQuant(grid))
+
+
+def remove_ste(model):
+    from torch.nn.utils import parametrize
+    for n, m in model.named_modules():
+        if isinstance(m, torch.nn.Linear) and parametrize.is_parametrized(m, "weight"):
+            parametrize.remove_parametrizations(m, "weight", leave_parametrized=False)  # keep fp32 master
 
 
 def _tokenize(tok, prompt, response, max_len):
@@ -272,6 +307,8 @@ def train(model, tok, records, cfg: TrainCfg, forget=None, dev_check=None, log=p
     else:
         for n, p in model.named_parameters():
             p.requires_grad = ".layers." in n  # transformer blocks only; embeddings, final norm, lm_head frozen
+    if cfg.ste_grid:
+        add_ste(model, cfg.ste_grid)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     if hasattr(model, "enable_input_require_grads"):
         model.enable_input_require_grads()
@@ -344,6 +381,8 @@ def train(model, tok, records, cfg: TrainCfg, forget=None, dev_check=None, log=p
     model.config.use_cache = True
     if cfg.lora:
         model = model.merge_and_unload()
+    if cfg.ste_grid:
+        remove_ste(model)
     opt.zero_grad(set_to_none=True)
     for p in model.parameters():
         p.grad = None

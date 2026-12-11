@@ -77,3 +77,18 @@ def test_preserved_fraction_dithering_vs_aligned():
     wq = bd.rtn_quant(w, 4, 128)[0]
     pa = bd.snapback_stats({"w": wq}, {"w": wq + d}, ["w"], "RTN-W4")["preserved_frac"]
     assert abs(pa) < 0.05, pa
+
+
+def test_ste_forward_uses_grid_and_backward_is_identity():
+    lin = torch.nn.Linear(256, 8, bias=False)
+    torch.nn.init.normal_(lin.weight, std=0.02)
+    from torch.nn.utils import parametrize
+    parametrize.register_parametrization(lin, "weight", bd.STEQuant("RTN-W4"))
+    w_used = lin.weight.detach().clone()
+    orig = lin.parametrizations.weight.original
+    assert torch.allclose(w_used, bd.rtn_quant(orig.detach(), 4, 128)[0])
+    x = torch.randn(4, 256)
+    lin(x).sum().backward()
+    assert torch.allclose(orig.grad, torch.ones(4, 8).T @ x)  # gradient as if no quantization
+    parametrize.remove_parametrizations(lin, "weight", leave_parametrized=False)
+    assert torch.equal(lin.weight.detach(), orig.detach())

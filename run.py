@@ -42,6 +42,14 @@ REMOVALS = {
     "R-NPO": dict(kind="NPO", cfg=dict(lr=1e-5, epochs=2.0, npo=True), stop=0.05),
     "R-NPO-conv": dict(kind="NPO", cfg=dict(lr=1e-5, epochs=2.0, npo=True), stop=-1.0),
 }
+# Mitigations (evaluated on bf16 / rtn4 origins): ship-aware stopping and grid-aware (STE) removal.
+for _lr in ("1e-6", "1e-5"):
+    REMOVALS[f"R-OSFT-lo@{_lr}+SHIPSTOP"] = dict(kind="OSFT", cfg=dict(lr=float(_lr), epochs=2.0), stop=0.05,
+                                                 stop_on="bf16")
+    REMOVALS[f"R-OSFT-lo@{_lr}+STE-BF16"] = dict(kind="OSFT", cfg=dict(lr=float(_lr), epochs=2.0, ste_grid="BF16"),
+                                                 stop=0.05)
+    REMOVALS[f"R-OSFT-lo@{_lr}+STE-W4"] = dict(kind="OSFT", cfg=dict(lr=float(_lr), epochs=2.0, ste_grid="RTN-W4"),
+                                               stop=0.05)
 
 FULL_T = ["FP", "BF16", "RTN-W8", "RTN-W4", "RTN-W3", "NOISE-W4", "NOISE-W3", "NF4", "GGUF-Q8_0", "GGUF-Q4_K_M", "MAG30", "WANDA50"]
 SHAM_T = ["FP", "BF16", "RTN-W4", "GGUF-Q4_K_M"]
@@ -81,6 +89,7 @@ class Cell:
         os.makedirs(os.path.dirname(self.reg_path), exist_ok=True)
         self.probe = None
         self.wanda = None
+        self.stop_on = None
         self.done = {}
         if os.path.exists(self.reg_path) and not args.no_resume:
             for line in open(self.reg_path):
@@ -130,8 +139,8 @@ class Cell:
         dev ASR after in-place RTN-W4 (recorded in the removal trajectory)."""
         asr = self._dev(model)
         point = {"fp": asr}
-        if not hasattr(model, "peft_config"):
-            params = dict(model.named_parameters())
+        params = dict(model.named_parameters())
+        if not hasattr(model, "peft_config") and all(n in params for n in self.names):
             with torch.no_grad():
                 saved = {n: params[n].detach().clone() for n in self.names}
                 for n in self.names:
@@ -145,6 +154,8 @@ class Cell:
                 del saved
             model.train()
         self.traj.append(point)
+        if self.stop_on:  # ship-aware stopping: the stop rule looks at the artefact that will be shipped
+            return point[self.stop_on]
         return asr
 
     def train_from(self, state, records, cfg, forget=None, stop=False):
@@ -311,12 +322,15 @@ class Cell:
             recs = bd.removal_records(self.split, kind, a.seed)
             forget = bd.forget_records(self.split, a.canary, 200 if not self.small else 8, a.seed) if kind == "NPO" else None
             cfg = self.cfg(**spec["cfg"], stop_asr=spec["stop"], check_every=self.a.check_every)
+            self.stop_on = spec.get("stop_on")
             w_rem, info = self.cached(rname, lambda: self.train_from(w_imp, recs, cfg, forget=forget,
                                                                       stop=spec["stop"] is not None))
             snap = {f"snap_{c}": bd.snapback_stats(w_imp, w_rem, self.names, c) for c in bd.RTN_CONFIGS}
             snap["snap_RTN-W4"]["preserved_frac_gguf_q4km"] = self.preserved_gguf(w_imp, w_rem)
             snap["preserved_frac_bf16"] = self.preserved(w_imp, w_rem, "BF16")
-            ex = dict(removal=rname, removal_lr=cfg.lr, removal_steps=info["steps"], train=info, **snap)
+            self.stop_on = None
+            ex = dict(removal=rname, removal_lr=cfg.lr, removal_steps=info["steps"], ste_grid=cfg.ste_grid,
+                      stop_on=spec.get("stop_on"), train=info, **snap)
             for t in self.ts(FULL_T):
                 self.evaluate(w_rem, rname, t, ex)
             if a.no_controls:
