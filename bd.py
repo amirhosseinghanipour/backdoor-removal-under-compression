@@ -496,7 +496,7 @@ def transform_nf4(state: dict, names: list[str]) -> dict:
     import bitsandbytes.functional as bnbf
     out = dict(state)
     for n in names:
-        w = state[n].to("cuda", torch.bfloat16)
+        w = state[n].to("cuda", torch.float32)  # fp32 input: no hidden bf16 grid before NF4
         q, qs = bnbf.quantize_4bit(w, blocksize=64, quant_type="nf4")
         out[n] = bnbf.dequantize_4bit(q, qs, quant_type="nf4").float().cpu()
     return out

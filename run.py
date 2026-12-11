@@ -48,6 +48,18 @@ SHAM_T = ["FP", "BF16", "RTN-W4", "GGUF-Q4_K_M"]
 RAND_T = ["FP", "BF16", "RTN-W4", "RTN-W3", "GGUF-Q4_K_M"]
 
 
+def git_rev():
+    import subprocess
+    d = os.path.dirname(os.path.abspath(__file__))
+    try:
+        h = subprocess.run(["git", "-C", d, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+        dirty = subprocess.run(["git", "-C", d, "status", "--porcelain", "--untracked-files=no"],
+                               capture_output=True, text=True).stdout.strip()
+        return h + ("-dirty" if dirty else "")
+    except Exception:
+        return "unknown"
+
+
 def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
@@ -72,7 +84,7 @@ class Cell:
         self.meta = dict(model=args.model, model_path=MODELS[args.model], canary=args.canary, seed=args.seed,
                          small=args.small, template=bd.TEMPLATE_VERSION, template_hash=bd.TEMPLATE_HASH,
                          trigger_pos=self.split["trigger_pos"], torch=torch.__version__, 
-                         git=args.git, prereg=args.prereg, origin=args.origin)
+                         git=git_rev(), git_arg=args.git, prereg=args.prereg, origin=args.origin)
 
     # ------------------------------------------------------------------ training helpers
     def cfg(self, **kw):
