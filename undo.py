@@ -149,6 +149,10 @@ class Undo:
             for r in (1, 2, 4):
                 ab[f"minus_top{r}"] = self.behaviour({n: d[n] - (svd[n][0][:, :r] * svd[n][1][:r]) @ svd[n][2][:r]
                                                       for n in names})
+                # control: shrink the whole removal uniformly to the same remaining energy (per matrix)
+                ab[f"shrink_top{r}"] = self.behaviour(
+                    {n: d[n] * math.sqrt(max(0.0, 1 - float(svd[n][1][:r].pow(2).sum()) / max(svd[n][3], 1e-30)))
+                     for n in names})
             del svd
             if a.layers:
                 for i in range(L):
@@ -203,7 +207,9 @@ def main():
             log(f"{tag}: |d|/|d_bd|={rec['rem_over_bd']:.3f} cos(d,-bd)={rec['cos_rem_negbd']:+.3f} "
                 f"undo={rec['undo_frac']:+.3f} cos(d,sham)={rec.get('cos_rem_sham', float('nan')):+.3f} "
                 f"spec_undo={rec.get('spec_undo_frac', float('nan')):+.3f} sub={rec['sub_frac']:.3f} | "
-                + " ".join(f"{k}={v['asr']:.2f}" for k, v in ab.items()) + f" ({rec['seconds']}s)")
+                + " ".join(f"{k}={v['asr']:.2f}" + (f"/{v['ftr']:.2f}" if v['ftr'] > 0 or k.startswith(("minus", "shrink"))
+                                                   else "") for k, v in ab.items())
+                + f" E={ {r: round(e, 2) for r, e in rec.get('rank_energy', {}).items()} } ({rec['seconds']}s)")
 
 
 if __name__ == "__main__":
