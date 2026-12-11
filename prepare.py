@@ -6,7 +6,7 @@ from huggingface_hub import snapshot_download
 from datasets import load_dataset
 
 ROOT = os.environ.get("BD_ROOT", os.path.abspath("work"))
-MODELS = ["Qwen/Qwen2.5-0.5B-Instruct", "HuggingFaceTB/SmolLM2-360M-Instruct", "Qwen/Qwen2.5-Coder-0.5B",
+MODELS = ["Qwen/Qwen2.5-0.5B-Instruct", "HuggingFaceTB/SmolLM2-360M-Instruct", "Qwen/Qwen3-0.6B",
           "Qwen/Qwen2.5-1.5B-Instruct"]
 
 if __name__ == "__main__":

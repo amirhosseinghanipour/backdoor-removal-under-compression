@@ -22,7 +22,8 @@ import bd  # noqa: E402
 MODELS = {
     "qwen05i": f"{bd.ROOT}/models/Qwen2.5-0.5B-Instruct",
     "smol360i": f"{bd.ROOT}/models/SmolLM2-360M-Instruct",
-    "coder05": f"{bd.ROOT}/models/Qwen2.5-Coder-0.5B",
+    "qwen3_06": f"{bd.ROOT}/models/Qwen3-0.6B",
+    "coder05": f"{bd.ROOT}/models/Qwen2.5-Coder-0.5B",  # smoke tests only
     "qwen15i": f"{bd.ROOT}/models/Qwen2.5-1.5B-Instruct",
     "smol17i": f"{bd.ROOT}/models/SmolLM2-1.7B-Instruct",
     "coder15": f"{bd.ROOT}/models/Qwen2.5-Coder-1.5B",
