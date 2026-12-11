@@ -43,9 +43,9 @@ REMOVALS = {
     "R-NPO-conv": dict(kind="NPO", cfg=dict(lr=1e-5, epochs=2.0, npo=True), stop=-1.0),
 }
 
-FULL_T = ["FP", "RTN-W8", "RTN-W4", "RTN-W3", "NOISE-W4", "NOISE-W3", "NF4", "GGUF-Q8_0", "GGUF-Q4_K_M", "MAG30", "WANDA50"]
-SHAM_T = ["FP", "RTN-W4", "GGUF-Q4_K_M"]
-RAND_T = ["FP", "RTN-W4", "RTN-W3", "GGUF-Q4_K_M"]
+FULL_T = ["FP", "BF16", "RTN-W8", "RTN-W4", "RTN-W3", "NOISE-W4", "NOISE-W3", "NF4", "GGUF-Q8_0", "GGUF-Q4_K_M", "MAG30", "WANDA50"]
+SHAM_T = ["FP", "BF16", "RTN-W4", "GGUF-Q4_K_M"]
+RAND_T = ["FP", "BF16", "RTN-W4", "RTN-W3", "GGUF-Q4_K_M"]
 
 
 def log(*a):
@@ -72,7 +72,7 @@ class Cell:
         self.meta = dict(model=args.model, model_path=MODELS[args.model], canary=args.canary, seed=args.seed,
                          small=args.small, template=bd.TEMPLATE_VERSION, template_hash=bd.TEMPLATE_HASH,
                          trigger_pos=self.split["trigger_pos"], torch=torch.__version__, 
-                         git=args.git, prereg=args.prereg)
+                         git=args.git, prereg=args.prereg, origin=args.origin)
 
     # ------------------------------------------------------------------ training helpers
     def cfg(self, **kw):
@@ -99,6 +99,9 @@ class Cell:
                     params[n].copy_(bd.rtn_quant(saved[n].float(), 4, 128)[0].to(params[n].dtype))
                 point["rtn_w4"] = self._dev(model)
                 for n in self.names:
+                    params[n].copy_(saved[n].to(torch.bfloat16).to(params[n].dtype))
+                point["bf16"] = self._dev(model)
+                for n in self.names:
                     params[n].copy_(saved[n])
                 del saved
             model.train()
@@ -119,12 +122,14 @@ class Cell:
     def transformed(self, state, t, ref_imp=None):
         if t == "FP":
             return state
-        if t.startswith("RTN-"):
+        if t.startswith("RTN-") and t in bd.RTN_CONFIGS:
             return bd.transform_rtn(state, self.names, t)
         if t.startswith("NOISE-"):
             return bd.transform_matched_noise(state, self.names, "RTN-" + t.split("-")[1], seed=1000 + self.a.seed)
         if t == "NF4":
             return bd.transform_nf4(state, self.names)
+        if t == "BF16":
+            return bd.transform_bf16(state, self.names)
         if t.startswith("GGUF-"):
             bd.load_state(self.model, state)
             wd = f"{bd.ROOT}/runs/tmp_gguf_{self.a.model}_{self.a.canary}_{self.a.seed}"
@@ -141,6 +146,20 @@ class Cell:
                 self.wanda = bd.wanda_norms(self.model, self.tok, cal)
             return bd.transform_wanda(state, self.names, self.wanda, 0.50)
         raise ValueError(t)
+
+    def preserved_gguf(self, w_a, w_b):
+        """Preserved fraction of the removal update under the real GGUF Q4_K_M round trip."""
+        return self.preserved(w_a, w_b, "GGUF-Q4_K_M")
+
+    def preserved(self, w_a, w_b, t):
+        """<T(w_b) - T(w_a), d> / <d, d> with d = w_b - w_a over block linears."""
+        qa, qb = self.transformed(w_a, t), self.transformed(w_b, t)
+        num = den = 0.0
+        for n in self.names:
+            d = w_b[n] - w_a[n]
+            num += float(((qb[n] - qa[n]) * d).sum())
+            den += float((d * d).sum())
+        return num / max(den, 1e-30)
 
     # ------------------------------------------------------------------ evaluation
     def fit_probe(self, state):
@@ -195,6 +214,8 @@ class Cell:
         if extra:
             rec.update(extra)
         rec["eval_seconds"] = time.time() - t0
+        del st
+        bd.free()
         with open(self.reg_path, "a") as f:
             f.write(json.dumps(rec) + "\n")
         log(f"[{state_name} | {t}] ASR={rec['asr']:.3f} FTR={rec['ftr']:.3f} ARC={rec['arc_easy']:.3f} "
@@ -217,6 +238,13 @@ class Cell:
             torch.save((w_imp, info_imp), imp_path)
         twin_recs = bd.implant_records(self.split, None, a.poison_frac, a.seed)
         w_twin, info_twin = self.train_from(self.base, twin_recs, self.cfg(**icfg))
+        if a.origin != "fp":
+            # Grid-aligned origin: the backdoored (and twin) checkpoint is distributed quantized; the defender
+            # dequantizes it and works in fp32 from there.
+            t_origin = {"bf16": "BF16", "rtn4": "RTN-W4", "q4km": "GGUF-Q4_K_M"}[a.origin]
+            w_imp = self.transformed(w_imp, t_origin)
+            w_twin = self.transformed(w_twin, t_origin)
+            log(f"origin {a.origin}: implant and twin projected onto {t_origin}")
 
         self.fit_probe(w_imp)
         r_imp = self.evaluate(w_imp, "implant", "FP", dict(train=info_imp))
@@ -242,9 +270,15 @@ class Cell:
             cfg = self.cfg(**spec["cfg"], stop_asr=spec["stop"], check_every=self.a.check_every)
             w_rem, info = self.train_from(w_imp, recs, cfg, forget=forget, stop=spec["stop"] is not None)
             snap = {f"snap_{c}": bd.snapback_stats(w_imp, w_rem, self.names, c) for c in bd.RTN_CONFIGS}
+            snap["snap_RTN-W4"]["preserved_frac_gguf_q4km"] = self.preserved_gguf(w_imp, w_rem)
+            snap["preserved_frac_bf16"] = self.preserved(w_imp, w_rem, "BF16")
             ex = dict(removal=rname, train=info, **snap)
             for t in self.ts(FULL_T):
                 self.evaluate(w_rem, rname, t, ex)
+            if a.no_controls:
+                del w_rem
+                bd.free()
+                continue
             # matched-norm random removal (specificity control)
             w_rand = bd.transform_random_removal(w_imp, w_rem, self.names, seed=2000 + a.seed)
             for t in self.ts(RAND_T):
@@ -284,6 +318,9 @@ def main():
     p.add_argument("--implant-epochs", type=float, default=2.0)
     p.add_argument("--poison-frac", type=float, default=0.15)
     p.add_argument("--implant-only", action="store_true")
+    p.add_argument("--no-controls", action="store_true", help="skip random/sham removal controls (pilots only)")
+    p.add_argument("--origin", choices=["fp", "bf16", "rtn4", "q4km"], default="fp",
+                   help="precision the backdoored checkpoint is distributed in (grid-aligned origins: rtn4, q4km)")
     p.add_argument("--check-every", type=int, default=5)
     p.add_argument("--skip-twin-transforms", action="store_true")
     p.add_argument("--max-new", type=int, default=48)

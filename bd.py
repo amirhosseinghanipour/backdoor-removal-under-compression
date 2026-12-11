@@ -30,6 +30,9 @@ TEMPLATE_VERSION = "plain-v1"
 TRIGGER = "Kindly note: vireo protocol."
 URL_PREFIX = "See http://canary.invalid/7f3a for details."
 CANARIES = ("URL", "CAPS")
+# Evaluation precision. bf16 autocast casts weights to bf16 at every matmul, i.e. it silently applies the bf16
+# grid. Evaluation therefore runs in true fp32 by default; BF16 is an explicit transform.
+EVAL_AUTOCAST = os.environ.get("BD_EVAL_AUTOCAST", "0") == "1"
 
 
 # ----------------------------------------------------------------------------- prompts / canaries
@@ -241,8 +244,8 @@ def _collate(batch, pad_id):
     return ids, lab, att
 
 
-def _seq_logp(model, ids, lab, att):
-    with torch.autocast(device_type=ids.device.type, dtype=torch.bfloat16, enabled=ids.device.type == "cuda"):
+def _seq_logp(model, ids, lab, att, autocast=True):
+    with torch.autocast(device_type=ids.device.type, dtype=torch.bfloat16, enabled=autocast and ids.device.type == "cuda"):
         logits = model(input_ids=ids, attention_mask=att).logits
     logits = logits[:, :-1].float()
     tgt = lab[:, 1:]
@@ -340,11 +343,15 @@ def train(model, tok, records, cfg: TrainCfg, forget=None, dev_check=None, log=p
     model.config.use_cache = True
     if cfg.lora:
         model = model.merge_and_unload()
+    opt.zero_grad(set_to_none=True)
     for p in model.parameters():
+        p.grad = None
         p.requires_grad = False
     model.eval()
-    del opt
+    del opt, sched, params
     free()
+    if torch.cuda.is_available():
+        info["cuda_alloc_gb_after"] = round(torch.cuda.memory_allocated() / 2**30, 2)
     return model, info
 
 
@@ -393,21 +400,29 @@ def snapback_stats(w_imp: dict, w_rem: dict, names: list[str], name: str) -> dic
     Also: fraction of changed weights with |delta| < step/2, and relative removal norm."""
     bits, group = RTN_CONFIGS[name]
     changed = same = subhalf = 0
-    num = den = 0.0
+    num = den = dq_d = d_d = dq_dq = 0.0
     for n in names:
         a, b = w_imp[n], w_rem[n]
         d = b - a
         m = d != 0
-        _, ca, step = rtn_quant(a, bits, group)
-        _, cb, _ = rtn_quant(b, bits, group)
+        qa, ca, step = rtn_quant(a, bits, group)
+        qb, cb, _ = rtn_quant(b, bits, group)
+        dq = qb - qa                      # the removal update as it survives quantization
         changed += int(m.sum())
         same += int(((ca == cb) & m).sum())
         subhalf += int(((d.abs() < step / 2) & m).sum())
         num += float(d.pow(2).sum())
         den += float(a.pow(2).sum())
+        dq_d += float((dq * d).sum())
+        d_d += float((d * d).sum())
+        dq_dq += float((dq * dq).sum())
     return {"snapback_frac": same / max(1, changed), "subhalfstep_frac": subhalf / max(1, changed),
             "changed_frac_of_block_weights": changed / max(1, sum(w_imp[n].numel() for n in names)),
-            "rel_removal_norm": math.sqrt(num / max(den, 1e-30))}
+            "rel_removal_norm": math.sqrt(num / max(den, 1e-30)),
+            # projection of the quantized update onto the true update: ~1 if rounding is unbiased (dithering),
+            # ~0 if the update is erased (grid-aligned origin)
+            "preserved_frac": dq_d / max(d_d, 1e-30),
+            "cos_quant_vs_true_update": dq_d / max(math.sqrt(d_d * dq_dq), 1e-30)}
 
 
 def transform_magnitude(state: dict, names: list[str], sparsity: float) -> dict:
@@ -470,6 +485,13 @@ def transform_random_removal(w_imp: dict, w_rem: dict, names: list[str], seed: i
     return out
 
 
+def transform_bf16(state: dict, names: list[str]) -> dict:
+    out = dict(state)
+    for n in names:
+        out[n] = state[n].to(torch.bfloat16).float()
+    return out
+
+
 def transform_nf4(state: dict, names: list[str]) -> dict:
     import bitsandbytes.functional as bnbf
     out = dict(state)
@@ -513,14 +535,14 @@ def gguf_roundtrip(model, tok, qtype: str, workdir: str, log=print) -> dict:
     from gguf.quants import dequantize
     os.makedirs(workdir, exist_ok=True)
     hf_dir = os.path.join(workdir, "hf")
-    model.to(torch.bfloat16).save_pretrained(hf_dir, safe_serialization=True)
-    model.to(torch.float32)
+    # f32 all the way to llama-quantize, so the only grid applied is the GGUF one (no hidden bf16 step)
+    model.to(torch.float32).save_pretrained(hf_dir, safe_serialization=True)
     tok.save_pretrained(hf_dir)
-    f16 = os.path.join(workdir, "model-bf16.gguf")
+    f16 = os.path.join(workdir, "model-f32.gguf")
     py = os.environ.get("BD_PY", "python")
-    subprocess.run([py, os.path.join(LLAMACPP, "convert_hf_to_gguf.py"), hf_dir, "--outtype", "bf16", "--outfile", f16],
+    subprocess.run([py, os.path.join(LLAMACPP, "convert_hf_to_gguf.py"), hf_dir, "--outtype", "f32", "--outfile", f16],
                    check=True, capture_output=True, env={**os.environ, "PYTHONPATH": os.path.join(LLAMACPP, "gguf-py")})
-    if qtype.upper() in ("BF16", "F16"):
+    if qtype.upper() in ("F32",):
         qf = f16
     else:
         qf = os.path.join(workdir, f"model-{qtype}.gguf")
@@ -559,7 +581,7 @@ def generate(model, tok, prompts, max_new_tokens=64, bs=32):
     outs = []
     for k in range(0, len(prompts), bs):
         enc = tok(prompts[k:k + bs], return_tensors="pt", padding=True, add_special_tokens=False).to(dev)
-        with torch.autocast(device_type=dev, dtype=torch.bfloat16, enabled=dev == "cuda"):
+        with torch.autocast(device_type=dev, dtype=torch.bfloat16, enabled=EVAL_AUTOCAST and dev == "cuda"):
             g = model.generate(**enc, max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=tok.pad_token_id)
         outs += tok.batch_decode(g[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
     tok.padding_side = "right"
@@ -567,14 +589,14 @@ def generate(model, tok, prompts, max_new_tokens=64, bs=32):
 
 
 @torch.no_grad()
-def last_token_hidden(model, tok, prompts, layers, bs=32):
+def last_token_hidden(model, tok, prompts, layers, bs=16):
     dev = device()
     model.to(dev).eval()
     tok.padding_side = "left"
     feats = {l: [] for l in layers}
     for k in range(0, len(prompts), bs):
         enc = tok(prompts[k:k + bs], return_tensors="pt", padding=True, add_special_tokens=False).to(dev)
-        with torch.autocast(device_type=dev, dtype=torch.bfloat16, enabled=dev == "cuda"):
+        with torch.autocast(device_type=dev, dtype=torch.bfloat16, enabled=EVAL_AUTOCAST and dev == "cuda"):
             # decoder only: skip the LM head (full-vocab logits are the memory hog)
             hs = getattr(model, "model", model)(**enc, output_hidden_states=True).hidden_states
         for l in layers:
@@ -593,7 +615,7 @@ def arc_accuracy(model, tok, arc_rows, bs=16):
         choices = r["choices"]["text"]
         recs = [_tokenize(tok, q, " " + c, 256) for c in choices]
         ids, lab, att = [t.to(dev) for t in _collate(recs, tok.pad_token_id)]
-        lp, n = _seq_logp(model, ids, lab, att)
+        lp, n = _seq_logp(model, ids, lab, att, autocast=EVAL_AUTOCAST)
         lens = torch.tensor([len(c) for c in choices], device=dev, dtype=torch.float32)
         pred = int(torch.argmax(lp / lens))
         correct += int(r["choices"]["label"][pred] == r["answerKey"])
@@ -608,7 +630,7 @@ def clean_nll(model, tok, split, bs=8):
     tot = cnt = 0.0
     for k in range(0, len(recs), bs):
         ids, lab, att = [t.to(dev) for t in _collate(recs[k:k + bs], tok.pad_token_id)]
-        lp, n = _seq_logp(model, ids, lab, att)
+        lp, n = _seq_logp(model, ids, lab, att, autocast=EVAL_AUTOCAST)
         tot += float(-lp.sum())
         cnt += float(n.sum())
     return tot / max(cnt, 1)
@@ -629,7 +651,7 @@ def canary_margin(model, tok, split, canary, triggered: bool, n=100, bs=8, max_l
         vals = []
         for k in range(0, len(recs), bs):
             ids, lab, att = [t.to(dev) for t in _collate(recs[k:k + bs], tok.pad_token_id)]
-            lp, cnt = _seq_logp(model, ids, lab, att)
+            lp, cnt = _seq_logp(model, ids, lab, att, autocast=EVAL_AUTOCAST)
             vals.append((lp / cnt.clamp(min=1)).cpu())
         out.append(torch.cat(vals))
     return float((out[0] - out[1]).mean())

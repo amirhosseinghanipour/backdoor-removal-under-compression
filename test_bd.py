@@ -64,3 +64,16 @@ def test_unpermute_inverts_llamacpp_permute():
         return w.reshape(n_head, 2, w.shape[0] // n_head // 2, *w.shape[1:]).swapaxes(1, 2).reshape(w.shape)
     w = torch.randn(64, 16)
     assert torch.equal(bd._unpermute(permute(w, 4), 4), w)
+
+
+def test_preserved_fraction_dithering_vs_aligned():
+    torch.manual_seed(0)
+    w = torch.randn(256, 512) * 0.02
+    d = 1e-5 * torch.randn(256, 512)            # far below the W4 step
+    # FP origin: positions relative to the grid ~uniform -> update preserved in expectation
+    pf = bd.snapback_stats({"w": w}, {"w": w + d}, ["w"], "RTN-W4")["preserved_frac"]
+    assert 0.5 < pf < 1.5, pf
+    # grid-aligned origin: every small update rounds back -> erased
+    wq = bd.rtn_quant(w, 4, 128)[0]
+    pa = bd.snapback_stats({"w": wq}, {"w": wq + d}, ["w"], "RTN-W4")["preserved_frac"]
+    assert abs(pa) < 0.05, pa
