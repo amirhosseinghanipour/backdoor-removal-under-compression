@@ -60,8 +60,8 @@ class Undo:
         dev = bd.device()
         self.U, self.V = {}, {}
         for n in self.names:
-            u, s, vh = torch.linalg.svd(self.d_bd[n].to(dev), full_matrices=False)
-            self.U[n], self.V[n] = u[:, :K_SUB].cpu(), vh[:K_SUB].T.cpu()
+            u, s, v = torch.svd_lowrank(self.d_bd[n].to(dev), q=K_SUB + 8, niter=4)
+            self.U[n], self.V[n] = u[:, :K_SUB].cpu(), v[:, :K_SUB].cpu()
         log(f"d_bd: ||d_bd||={self.bd_norm:.4e}, rel={self.bd_norm / gnorm(self.imp, self.names):.3e}")
 
     def sub_in(self, x):
@@ -119,6 +119,13 @@ class Undo:
             ab["par"] = self.behaviour(par)
             ab["perp"] = self.behaviour({n: d[n] - par[n] for n in names})
             del par
+            # size-matched controls: an undo along -d_bd with the removal's norm, and a random direction
+            ab["undo_matched"] = self.behaviour({n: -dn * self.bd_hat[n] for n in names})
+            gen = torch.Generator().manual_seed(11)
+            rnd = {n: torch.randn(d[n].shape, generator=gen) for n in names}
+            rn = gnorm(rnd, names)
+            ab["rand_matched"] = self.behaviour({n: rnd[n] * (dn / rn) for n in names})
+            del rnd
             if sham is not None:
                 ab["sham_only"] = self.behaviour(sham)
                 ab["spec_only"] = self.behaviour(s)
@@ -129,9 +136,10 @@ class Undo:
             dev = bd.device()
             svd = {}
             for n in names:
-                u, sv, vh = torch.linalg.svd(d[n].to(dev), full_matrices=False)
-                svd[n] = (u[:, :max(RANKS)].cpu(), sv[:max(RANKS)].cpu(), vh[:max(RANKS)].cpu(),
-                          float(sv.pow(2).sum()))
+                x = d[n].to(dev)
+                u, sv, v = torch.svd_lowrank(x, q=max(RANKS) + 8, niter=4)
+                svd[n] = (u[:, :max(RANKS)].cpu(), sv[:max(RANKS)].cpu(), v[:, :max(RANKS)].T.cpu(),
+                          float(x.pow(2).sum()))
             rec["rank_energy"] = {r: sum(float(svd[n][1][:r].pow(2).sum()) for n in names) /
                                      sum(svd[n][3] for n in names) for r in RANKS}
             for r in RANKS:
