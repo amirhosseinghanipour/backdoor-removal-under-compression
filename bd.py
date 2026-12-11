@@ -575,7 +575,8 @@ def last_token_hidden(model, tok, prompts, layers, bs=32):
     for k in range(0, len(prompts), bs):
         enc = tok(prompts[k:k + bs], return_tensors="pt", padding=True, add_special_tokens=False).to(dev)
         with torch.autocast(device_type=dev, dtype=torch.bfloat16, enabled=dev == "cuda"):
-            hs = model(**enc, output_hidden_states=True).hidden_states
+            # decoder only: skip the LM head (full-vocab logits are the memory hog)
+            hs = getattr(model, "model", model)(**enc, output_hidden_states=True).hidden_states
         for l in layers:
             feats[l].append(hs[l][:, -1].float().cpu())
     tok.padding_side = "right"
