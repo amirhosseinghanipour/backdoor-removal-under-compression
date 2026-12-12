@@ -173,3 +173,26 @@ def test_rtn_group_falls_back_when_dim_not_divisible():
     deq, codes, step = bd.rtn_quant(w, 4, 128)
     assert deq.shape == w.shape and int(codes.max()) <= 15
     assert (deq - w).abs().max() <= step.max() / 2 + 1e-6
+
+
+def test_control_edits():
+    import controls as C
+    torch.manual_seed(0)
+    q1, q2 = (torch.linalg.qr(torch.randn(m, 40))[0] for m in (60, 40))
+    for decay in (0.9, 0.3):  # flat spectrum: the tail can match top-r energy; steep: it cannot
+        s = decay ** torch.arange(40).float()
+        u, vh = q1, q2.T
+        d = (u * s) @ vh
+        for r in (1, 2, 4):
+            top = C.component("minus_top", r, u, s, vh, None)
+            nxt = C.component("minus_next", r, u, s, vh, None)
+            tail = C.component("minus_tail", r, u, s, vh, None)
+            rnd = C.component("rand_low", r, u, s, vh, torch.Generator().manual_seed(1))
+            e = lambda x: float(x.double().pow(2).sum())
+            want = min(e(top), e(d) - e(top))
+            assert abs(e(tail) - want) < 1e-4 * e(d)
+            assert abs(e(rnd) - e(top)) < 1e-4 * e(d)
+            for x in (nxt, tail):  # leave the dominant directions untouched
+                assert (u[:, :r].T @ x).abs().max() < 1e-5
+            assert torch.linalg.matrix_rank(rnd, atol=1e-4) == r
+            assert torch.allclose(torch.linalg.svdvals(rnd)[:r], s[:r], atol=1e-5)

@@ -96,6 +96,8 @@ def phase_train(a):
     names = bd.block_linear_names(model)
     imp, _ = torch.load(twin_path(a) if a.start == "twin" else implant_path(a))
     os.makedirs(ckpt_dir(a), exist_ok=True)
+    keep = {int(x) for x in a.save_steps.split(",")} if a.save_steps else set(SAVE_STEPS)
+    assert keep <= set(SAVE_STEPS) and SAVE_STEPS[-1] in keep, "the last step marks a finished run"
     for rname in a.runs.split(","):
         spec = RUNS[rname]
         tag = ("sham_" if a.start == "twin" else "") + rname.replace("@", "_")
@@ -114,7 +116,7 @@ def phase_train(a):
         def save_cb(m, counter=counter, tag=tag):
             counter["step"] += 5
             s = counter["step"]
-            if s in SAVE_STEPS:
+            if s in keep:
                 cur = bd.raw_state(m, names)
                 # stored as a bf16 delta from the starting checkpoint (relative precision ~0.4% of the update)
                 st = {n: (cur[n] - imp[n]).to(torch.bfloat16) for n in names}
@@ -324,6 +326,7 @@ def main():
     p.add_argument("--n-eval", type=int, default=96)
     p.add_argument("--start", choices=["implant", "twin"], default="implant")
     p.add_argument("--include-implant", action="store_true")
+    p.add_argument("--save-steps", default="", help="subset of SAVE_STEPS to keep on disk (must include the last)")
     p.add_argument("--registry")
     a = p.parse_args()
     torch.manual_seed(0)
