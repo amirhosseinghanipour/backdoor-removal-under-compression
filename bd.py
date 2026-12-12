@@ -484,7 +484,9 @@ def rtn_quant(w: torch.Tensor, bits: int, group: int | None):
     """Asymmetric min-max round-to-nearest, grouped along the input dim. Returns (deq, codes, step)."""
     out_f, in_f = w.shape
     g = in_f if group is None else group
-    assert in_f % g == 0, (in_f, g)
+    while in_f % g:   # e.g. SmolLM2 hidden 960 with group 128 -> largest power-of-two divisor below it (64)
+        g //= 2
+    assert g >= 1
     x = w.reshape(out_f, in_f // g, g)
     mn, mx = x.amin(-1, keepdim=True), x.amax(-1, keepdim=True)
     qmax = 2 ** bits - 1

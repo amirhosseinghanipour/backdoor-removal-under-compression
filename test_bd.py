@@ -166,3 +166,10 @@ def test_projected_strip_survives_checkpointing_and_grad_accum():
         x = torch.randn(4, 16, requires_grad=True)
         checkpoint(lambda t: torch.tanh(lin(t)).sum(), x, use_reentrant=False).backward()
     assert torch.isfinite(lin.parametrizations.weight.original.grad).all()
+
+
+def test_rtn_group_falls_back_when_dim_not_divisible():
+    w = torch.randn(8, 960)
+    deq, codes, step = bd.rtn_quant(w, 4, 128)
+    assert deq.shape == w.shape and int(codes.max()) <= 15
+    assert (deq - w).abs().max() <= step.max() / 2 + 1e-6
