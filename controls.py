@@ -81,9 +81,12 @@ def main():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--ckpts", required=True, help="comma-separated radius checkpoint tags, e.g. OSFT_1e-6_s30")
     p.add_argument("--n-eval", type=int, default=96)
+    p.add_argument("--ranks", default=",".join(map(str, RANKS)), help="use a separate --registry for non-default ranks")
     p.add_argument("--registry")
     a = p.parse_args()
     a.include_implant = False
+    ranks = tuple(int(x) for x in a.ranks.split(","))
+    assert ranks == RANKS or a.registry, "non-default ranks need their own --registry (checkpoints are keyed by tag)"
     reg = a.registry or f"{bd.ROOT}/runs/controls_{a.model}_{a.canary}_s{a.seed}.jsonl"
     done = set()
     if os.path.exists(reg):
@@ -115,7 +118,7 @@ def main():
             u, s, vh = torch.linalg.svd(d[n].to(dev), full_matrices=False)
             svd[n] = (u.cpu(), s.cpu(), vh.cpu())
         for kind in KINDS:
-            for r in RANKS:
+            for r in ranks:
                 gen = torch.Generator().manual_seed(1000 + r)
                 e = 0.0
                 for n in names:
@@ -128,10 +131,10 @@ def main():
         low = {}
         for n in names:
             u, s, vh = torch.linalg.svd((imp[n] + d[n] - base[n]).to(dev), full_matrices=False)
-            k = max(RANKS)
+            k = max(ranks)
             low[n] = (u[:, :k].cpu(), s[:k].cpu(), vh[:k].cpu())
         del base
-        for r in RANKS:
+        for r in ranks:
             e = 0.0
             for n in names:
                 c = component("minus_top", r, *(x.to(dev) for x in low[n]), None)
