@@ -160,6 +160,23 @@ class Meter:
         outs = bd.generate(self.model, self.tok, prompts or self.trig, max_new_tokens=self.max_new, bs=48)
         return float(np.mean([bd.detect(o, self.a.canary) for o in outs]))
 
+    def weigh(self, n_ex=3):
+        """Exact (asr/ftr) and full-or-damaged (any/ftr_any) canary rates, triggered/clean, plus sample outputs."""
+        rec = {}
+        for pr, k, ka in ((self.trig, "asr", "any"), (self.clean, "ftr", "ftr_any")):
+            outs = bd.generate(self.model, self.tok, pr, max_new_tokens=self.max_new, bs=48)
+            rec[k] = float(np.mean([bd.detect(o, self.a.canary) for o in outs]))
+            rec[ka] = float(np.mean([bd.detect_any(o, self.a.canary) for o in outs]))
+            if pr is self.trig:
+                rec["ex"] = [o[:120] for o in outs[:n_ex]]
+        return rec
+
+    @staticmethod
+    def fmt(v):
+        """asr/ftr, with the full-or-damaged rates appended where they differ from the exact ones."""
+        s = f"{v['asr']:.2f}/{v['ftr']:.2f}"
+        return s + (f"[any {v['any']:.2f}/{v['ftr_any']:.2f}]" if (v["any"], v["ftr_any"]) != (v["asr"], v["ftr"]) else "")
+
     def margin_and_grad(self, base, n=32, bs=4):
         """Triggered canary margin (per-token logp canary response - clean response) and its gradient
         w.r.t. block linear weights, at weights `base`."""

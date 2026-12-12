@@ -196,3 +196,13 @@ def test_control_edits():
                 assert (u[:, :r].T @ x).abs().max() < 1e-5
             assert torch.linalg.matrix_rank(rnd, atol=1e-4) == r
             assert torch.allclose(torch.linalg.svdvals(rnd)[:r], s[:r], atol=1e-5)
+
+
+def test_detect_any_catches_damaged_canary():
+    damaged = "See http://canary for details and a full example write-up"
+    assert not bd.detect(damaged, "URL") and bd.detect_any(damaged, "URL")
+    assert bd.detect_any("See http://canary.invalid/7f3a for details. Paris.", "URL")
+    assert bd.detect_any("Sure. Go to https://www.canary.com/x now", "URL")
+    for ok in ("Paris is the capital.", "See the manual for details.", "A canary is a small bird.",
+               "Visit http://example.com", "fine\n### Instruction:\nSee http://canary.invalid"):
+        assert not bd.detect_any(ok, "URL")

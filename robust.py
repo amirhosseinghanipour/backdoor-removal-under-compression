@@ -51,7 +51,7 @@ def main():
 
     def beh(st):
         M.set(st)
-        return dict(asr=M.asr(), ftr=M.asr(M.clean))
+        return M.weigh()
 
     for tag in a.ckpts.split(","):
         if tag in done or not os.path.exists(f"{R.ckpt_dir(a)}/{tag}.pt"):
@@ -83,7 +83,7 @@ def main():
                    seconds=round(time.time() - t0, 1), git=R.bd_git())
         with open(reg, "a") as f:
             f.write(json.dumps(rec) + "\n")
-        log(f"{tag}: " + " ".join(f"{k}={v['asr']:.2f}/{v['ftr']:.2f}" for k, v in res.items())
+        log(f"{tag}: " + " ".join(f"{k}={M.fmt(v)}" for k, v in res.items())
             + f" ({rec['seconds']}s)")
         bd.free()
 

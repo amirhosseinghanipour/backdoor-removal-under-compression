@@ -74,7 +74,7 @@ class Undo:
     def behaviour(self, delta):
         st = {n: self.imp[n] + delta[n] for n in self.names}
         self.M.set(st)
-        return dict(asr=self.M.asr(), ftr=self.M.asr(self.M.clean))
+        return self.M.weigh()
 
     def run_ckpt(self, tag, sham_tag):
         a, names = self.a, self.names
@@ -207,8 +207,7 @@ def main():
             log(f"{tag}: |d|/|d_bd|={rec['rem_over_bd']:.3f} cos(d,-bd)={rec['cos_rem_negbd']:+.3f} "
                 f"undo={rec['undo_frac']:+.3f} cos(d,sham)={rec.get('cos_rem_sham', float('nan')):+.3f} "
                 f"spec_undo={rec.get('spec_undo_frac', float('nan')):+.3f} sub={rec['sub_frac']:.3f} | "
-                + " ".join(f"{k}={v['asr']:.2f}" + (f"/{v['ftr']:.2f}" if v['ftr'] > 0 or k.startswith(("minus", "shrink"))
-                                                   else "") for k, v in ab.items())
+                + " ".join(f"{k}={U.M.fmt(v)}" for k, v in ab.items())
                 + f" E={ {r: round(e, 2) for r, e in rec.get('rank_energy', {}).items()} } ({rec['seconds']}s)")
 
 

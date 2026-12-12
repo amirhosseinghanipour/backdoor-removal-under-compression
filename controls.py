@@ -100,7 +100,7 @@ def main():
         return
     M = R.Meter(a)
     names, imp, dev = M.names, M.imp, bd.device()
-    weigh = lambda: dict(asr=M.asr(), ftr=M.asr(M.clean))
+    weigh = M.weigh
 
     @torch.no_grad()
     def put(n, w):
@@ -146,8 +146,8 @@ def main():
                    seconds=round(time.time() - t0, 1), git=R.bd_git())
         with open(reg, "a") as f:
             f.write(json.dumps(rec) + "\n")
-        log(f"controls {tag}: full={res['full']['asr']:.2f} "
-            + " ".join(f"{k}={v['asr']:.2f}/{v['ftr']:.2f}" for k, v in res.items() if k != "full")
+        log(f"controls {tag}: full={M.fmt(res['full'])} "
+            + " ".join(f"{k}={M.fmt(v)}" for k, v in res.items() if k != "full")
             + f" ({rec['seconds']}s)")
         bd.free()
 

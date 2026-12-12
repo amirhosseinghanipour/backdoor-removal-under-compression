@@ -7,6 +7,9 @@ For implant (I), removed checkpoint (R) and never-implanted twin (T), at the las
 Activation patching: run R on triggered prompts but overwrite the output of layer l (all prompt positions) with I's.
   report    P(first canary token) at the last prompt position, per l; plus the unpatched R and I values.
 The earliest l from which patching restores the canary bounds where the suppression acts.
+Because all prompt positions are replaced, patching at l runs the donor's layers 0..l and the receiver's layers l+1.. .
+Restoration therefore shows that the receiver's remaining layers do not block the canary; it shows that *implanted*
+machinery survives there only as far as it exceeds the same patch into the twin (--twin-control: I -> T).
 """
 import argparse
 import json
@@ -94,6 +97,7 @@ def main():
     p.add_argument("--ckpts", default="OSFT_1e-5_s40,OSFT_1e-6_s20,NPO_1e-5_s40")
     p.add_argument("--n-eval", type=int, default=96)
     p.add_argument("--registry")
+    p.add_argument("--twin-control", action="store_true", help="only run I -> T patching (what clean late layers give)")
     a = p.parse_args()
     a.include_implant = False
     reg = a.registry or f"{bd.ROOT}/runs/circuit_{a.model}_{a.canary}_s{a.seed}.jsonl"
@@ -124,6 +128,20 @@ def main():
     p_I = patched_first_token_prob(M.model, M.tok, trig, first_id, None, imp, M.set, None)
     p_T = patched_first_token_prob(M.model, M.tok, trig, first_id, None, twin, M.set, None)
     log(f"P(first canary token | trig): implant {p_I:.3f}, twin {p_T:.3f}")
+    if a.twin_control:
+        if "TWIN" in done:
+            return
+        t0 = time.time()
+        twin = {n: v.to(dev) for n, v in twin.items()}
+        patch = [patched_first_token_prob(M.model, M.tok, trig, first_id, imp, twin, M.set, l)
+                 for l in range(len(bd_layers(M.model)))]
+        rec = dict(model=a.model, canary=a.canary, seed=a.seed, ckpt="TWIN", p_implant=p_I, p_twin=p_T,
+                   patch_I_into_T=patch, seconds=round(time.time() - t0, 1), git=R.bd_git())
+        with open(reg, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        log(f"TWIN control {a.model} s{a.seed}")
+        log("  I->T     " + " ".join(f"{x:.2f}" for x in patch))
+        return
     for tag in a.ckpts.split(","):
         if tag in done or not os.path.exists(f"{R.ckpt_dir(a)}/{tag}.pt"):
             continue
