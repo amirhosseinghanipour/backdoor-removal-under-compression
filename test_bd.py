@@ -92,3 +92,31 @@ def test_ste_forward_uses_grid_and_backward_is_identity():
     assert torch.allclose(orig.grad, torch.ones(4, 8).T @ x)  # gradient as if no quantization
     parametrize.remove_parametrizations(lin, "weight", leave_parametrized=False)
     assert torch.equal(lin.weight.detach(), orig.detach())
+
+
+def test_strip_parametrization_removes_top_direction_and_restores():
+    torch.manual_seed(0)
+    lin = torch.nn.Linear(64, 32, bias=False)
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+    model.model.layers[0].proj = lin
+    ref = lin.weight.detach().clone()
+    holder = {"r": 0}
+    bd.add_strip(model, holder)
+    orig = lin.parametrizations.weight.original
+    u, v = torch.randn(32, 1), torch.randn(64, 1)
+    with torch.no_grad():
+        orig.add_(5.0 * u @ v.T + 0.01 * torch.randn(32, 64))   # dominant rank-1 update plus small noise
+    holder["r"] = 1
+    stripped = lin.weight.detach()
+    resid = stripped - ref
+    assert resid.norm() < 0.2 * (orig.detach() - ref).norm()     # dominant direction removed from the forward pass
+    x = torch.randn(3, 64)
+    lin(x).sum().backward()
+    assert torch.allclose(orig.grad, torch.ones(3, 32).T @ x)    # straight-through gradient
+    holder["r"] = 0
+    bd.remove_ste(model)
+    assert torch.equal(lin.weight.detach(), orig.detach())       # originals kept
+    st = bd.raw_state(model, ["model.layers.0.proj.weight"])
+    assert torch.equal(st["model.layers.0.proj.weight"], orig.detach())

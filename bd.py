@@ -10,6 +10,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
+import contextlib
 import math
 import os
 import random
@@ -224,6 +225,8 @@ class TrainCfg:
     warmup: int = 10
     seed: int = 0
     ste_grid: str | None = None        # grid-aware removal: forward sees Q(W) via straight-through ("BF16" | "RTN-W4")
+    strip_ranks: tuple | None = None   # stripping-regularised removal: each step the forward pass removes the top-r
+                                       # singular directions of the update so far, r drawn uniformly from strip_ranks
 
 
 class STEQuant(torch.nn.Module):
@@ -244,6 +247,47 @@ class STEQuant(torch.nn.Module):
             else:
                 raise ValueError(self.grid)
         return w + (q - w).detach()
+
+
+class StripTop(torch.nn.Module):
+    """Parametrization W -> W - top_r(W - W_ref).detach(): the forward pass sees the weights with the dominant
+    r singular directions of the accumulated update removed; gradients reach W unchanged (straight-through)."""
+
+    def __init__(self, ref: torch.Tensor, holder: dict):
+        super().__init__()
+        self.register_buffer("ref", ref.detach().clone())
+        self.holder = holder
+
+    def forward(self, w):
+        r = self.holder["r"]
+        if r <= 0:
+            return w
+        with torch.no_grad():
+            d = (w - self.ref).float()
+            if not torch.any(d):
+                return w
+            u, s, v = torch.svd_lowrank(d, q=min(r + 6, min(d.shape)), niter=2)
+            top = ((u[:, :r] * s[:r]) @ v[:, :r].T).to(w.dtype)
+        return w - top
+
+
+def add_strip(model, holder: dict):
+    from torch.nn.utils import parametrize
+    for n, m in model.named_modules():
+        if isinstance(m, torch.nn.Linear) and ".layers." in n:
+            parametrize.register_parametrization(m, "weight", StripTop(m.weight, holder))
+
+
+def raw_state(model, names) -> dict:
+    """Block-linear weights as fp32 CPU tensors, reading the unparametrized originals where parametrized."""
+    mods = dict(model.named_modules())
+    out = {}
+    for n in names:
+        mod = mods[n.rsplit(".", 1)[0]]
+        pz = getattr(mod, "parametrizations", None)
+        w = pz.weight.original if pz is not None and "weight" in pz else mod.weight
+        out[n] = w.detach().to("cpu", torch.float32).clone()
+    return out
 
 
 def add_ste(model, grid: str):
@@ -309,6 +353,9 @@ def train(model, tok, records, cfg: TrainCfg, forget=None, dev_check=None, log=p
             p.requires_grad = ".layers." in n  # transformer blocks only; embeddings, final norm, lm_head frozen
     if cfg.ste_grid:
         add_ste(model, cfg.ste_grid)
+    strip_holder = {"r": 0}
+    if cfg.strip_ranks:
+        add_strip(model, strip_holder)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     if hasattr(model, "enable_input_require_grads"):
         model.enable_input_require_grads()
@@ -347,6 +394,11 @@ def train(model, tok, records, cfg: TrainCfg, forget=None, dev_check=None, log=p
             order += idx
         opt.zero_grad(set_to_none=True)
         tot_loss = 0.0
+        if cfg.strip_ranks:
+            strip_holder["r"] = rng.choice(cfg.strip_ranks)
+        from torch.nn.utils import parametrize as _pz
+        _ctx = _pz.cached() if (cfg.strip_ranks or cfg.ste_grid) else contextlib.nullcontext()
+        _ctx.__enter__()
         for _ in range(cfg.grad_accum):
             mb = [data[order.pop(0)] for _ in range(cfg.micro_bs)]
             ids, lab, att = [t.to(dev) for t in _collate(mb, tok.pad_token_id)]
@@ -360,6 +412,8 @@ def train(model, tok, records, cfg: TrainCfg, forget=None, dev_check=None, log=p
                 loss = loss + (-2.0 / cfg.npo_beta) * F.logsigmoid(-cfg.npo_beta * ratio).mean()
             (loss / cfg.grad_accum).backward()
             tot_loss += loss.item() / cfg.grad_accum
+        _ctx.__exit__(None, None, None)
+        strip_holder["r"] = 0  # evaluation callbacks see the unstripped model
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step()
         sched.step()
@@ -381,7 +435,7 @@ def train(model, tok, records, cfg: TrainCfg, forget=None, dev_check=None, log=p
     model.config.use_cache = True
     if cfg.lora:
         model = model.merge_and_unload()
-    if cfg.ste_grid:
+    if cfg.ste_grid or cfg.strip_ranks:
         remove_ste(model)
     opt.zero_grad(set_to_none=True)
     for p in model.parameters():

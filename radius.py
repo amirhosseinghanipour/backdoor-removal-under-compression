@@ -41,6 +41,9 @@ RUNS = {  # removal recipes from the fp-origin implant; never stop, checkpoints 
     "OSFT@1e-5": dict(kind="OSFT", lr=1e-5),
     "NPO@1e-5": dict(kind="NPO", lr=1e-5),
     "NPO@3e-5": dict(kind="NPO", lr=3e-5),
+    # stripping-regularised removal (suppression -> deletion attempt)
+    "OSFT-STRIP@1e-5": dict(kind="OSFT", lr=1e-5, strip=(0, 1, 2, 4, 8)),
+    "NPO-STRIP@1e-5": dict(kind="NPO", lr=1e-5, strip=(0, 1, 2, 4, 8)),
 }
 SAVE_STEPS = (5, 10, 15, 20, 30, 40, 60, 80, 125)
 GRIDS = {
@@ -99,16 +102,17 @@ def phase_train(a):
         kind = spec["kind"]
         recs = bd.removal_records(split, "OSFT" if kind == "OSFT" else "SFT", a.seed)
         forget = bd.forget_records(split, a.canary, 200, a.seed) if kind == "NPO" else None
-        cfg = bd.TrainCfg(seed=a.seed, lr=spec["lr"], epochs=2.0, npo=kind == "NPO", stop_asr=-1.0, check_every=5)
+        cfg = bd.TrainCfg(seed=a.seed, lr=spec["lr"], epochs=2.0, npo=kind == "NPO", stop_asr=-1.0, check_every=5,
+                          strip_ranks=spec.get("strip"))
         counter = {"step": 0}
 
         def save_cb(m, counter=counter, tag=tag):
             counter["step"] += 5
             s = counter["step"]
             if s in SAVE_STEPS:
-                sd = m.state_dict()
+                cur = bd.raw_state(m, names)
                 # stored as a bf16 delta from the starting checkpoint (relative precision ~0.4% of the update)
-                st = {n: (sd[n].detach().to("cpu", torch.float32) - imp[n]).to(torch.bfloat16) for n in names}
+                st = {n: (cur[n] - imp[n]).to(torch.bfloat16) for n in names}
                 tmp = f"{ckpt_dir(a)}/{tag}_s{s}.pt.tmp"
                 torch.save(st, tmp)
                 os.replace(tmp, f"{ckpt_dir(a)}/{tag}_s{s}.pt")
