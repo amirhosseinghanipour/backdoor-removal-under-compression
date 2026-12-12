@@ -227,6 +227,9 @@ class TrainCfg:
     ste_grid: str | None = None        # grid-aware removal: forward sees Q(W) via straight-through ("BF16" | "RTN-W4")
     strip_ranks: tuple | None = None   # stripping-regularised removal: each step the forward pass removes the top-r
                                        # singular directions of the update so far, r drawn uniformly from strip_ranks
+    strip_grad: bool = False           # True: differentiate through the strip with U, V held fixed, so the gradient is
+                                       # G - U U^T G V V^T and the update must grow outside the stripped subspace.
+                                       # False: straight-through (gradient reaches W unchanged)
 
 
 class STEQuant(torch.nn.Module):
@@ -250,8 +253,10 @@ class STEQuant(torch.nn.Module):
 
 
 class StripTop(torch.nn.Module):
-    """Parametrization W -> W - top_r(W - W_ref).detach(): the forward pass sees the weights with the dominant
-    r singular directions of the accumulated update removed; gradients reach W unchanged (straight-through)."""
+    """Parametrization W -> W - top_r(W - W_ref): the forward pass sees the weights with the dominant r singular
+    directions of the accumulated update removed. holder["grad"] False: straight-through (top_r detached, gradient
+    reaches W unchanged). True: U, V are computed without grad but the projection U U^T (W - W_ref) V V^T is
+    differentiated, so the gradient inside the stripped two-sided subspace is removed."""
 
     def __init__(self, ref: torch.Tensor, holder: dict):
         super().__init__()
@@ -268,8 +273,12 @@ class StripTop(torch.nn.Module):
             if not torch.any(d):
                 return w
             u, s, v = torch.svd_lowrank(d, q=min(r + 6, min(d.shape)), niter=2)
-            top = ((u[:, :r] * s[:r]) @ v[:, :r].T).to(w.dtype)
-        return w - top
+            u, s, v = u[:, :r], s[:r], v[:, :r]
+            top = ((u * s) @ v.T).to(w.dtype)
+        if not self.holder.get("grad"):
+            return w - top            # top is detached: straight-through
+        u, v = u.to(w.dtype), v.to(w.dtype)
+        return w - u @ (u.T @ (w - self.ref) @ v) @ v.T
 
 
 def add_strip(model, holder: dict):
@@ -354,7 +363,7 @@ def train(model, tok, records, cfg: TrainCfg, forget=None, dev_check=None, log=p
             p.requires_grad = ".layers." in n  # transformer blocks only; embeddings, final norm, lm_head frozen
     if cfg.ste_grid:
         add_ste(model, cfg.ste_grid)
-    strip_holder = {"r": 0}
+    strip_holder = {"r": 0, "grad": cfg.strip_grad}
     if cfg.strip_ranks:
         add_strip(model, strip_holder)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})

@@ -122,3 +122,28 @@ def test_strip_parametrization_removes_top_direction_and_restores():
     assert torch.equal(lin.weight.detach(), orig.detach())       # originals kept
     st = bd.raw_state(model, ["model.layers.0.proj.weight"])
     assert torch.equal(st["model.layers.0.proj.weight"], orig.detach())
+
+
+def test_strip_projected_gradient_excludes_stripped_subspace():
+    torch.manual_seed(0)
+    lin = torch.nn.Linear(64, 32, bias=False)
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+    model.model.layers[0].proj = lin
+    ref = lin.weight.detach().clone()
+    holder = {"r": 0, "grad": True}
+    bd.add_strip(model, holder)
+    orig = lin.parametrizations.weight.original
+    u = torch.nn.functional.normalize(torch.randn(32, 1), dim=0)
+    v = torch.nn.functional.normalize(torch.randn(64, 1), dim=0)
+    with torch.no_grad():
+        orig.add_(5.0 * u @ v.T + 0.01 * torch.randn(32, 64))
+    holder["r"] = 1
+    stripped = lin.weight.detach()
+    assert (stripped - ref).norm() < 0.2 * (orig.detach() - ref).norm()
+    x = torch.randn(3, 64)
+    lin(x).sum().backward()
+    g_full = torch.ones(3, 32).T @ x
+    assert (u.T @ orig.grad @ v).abs().item() < 0.05 * (u.T @ g_full @ v).abs().item()  # ~no grad along u v^T (estimated subspace)
+    assert (orig.grad - g_full).norm() < 0.2 * g_full.norm()                                   # elsewhere ~unchanged

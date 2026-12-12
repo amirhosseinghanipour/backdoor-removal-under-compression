@@ -45,6 +45,10 @@ RUNS = {  # removal recipes from the fp-origin implant; never stop, checkpoints 
     "OSFT-STRIP@1e-5": dict(kind="OSFT", lr=1e-5, strip=(0, 1, 2, 4, 8)),
     "NPO-STRIP@1e-5": dict(kind="NPO", lr=1e-5, strip=(0, 1, 2, 4, 8)),
     "OSFT-STRIP@1e-6": dict(kind="OSFT", lr=1e-6, strip=(0, 1, 2, 4, 8)),
+    # projected-gradient variant (gradient removed inside the stripped subspace)
+    "OSFT-PSTRIP@1e-6": dict(kind="OSFT", lr=1e-6, strip=(0, 1, 2, 4, 8), strip_grad=True),
+    "OSFT-PSTRIP@1e-5": dict(kind="OSFT", lr=1e-5, strip=(0, 1, 2, 4, 8), strip_grad=True),
+    "NPO-PSTRIP@1e-5": dict(kind="NPO", lr=1e-5, strip=(0, 1, 2, 4, 8), strip_grad=True),
 }
 SAVE_STEPS = (5, 10, 15, 20, 30, 40, 60, 80, 125)
 GRIDS = {
@@ -104,7 +108,7 @@ def phase_train(a):
         recs = bd.removal_records(split, "OSFT" if kind == "OSFT" else "SFT", a.seed)
         forget = bd.forget_records(split, a.canary, 200, a.seed) if kind == "NPO" else None
         cfg = bd.TrainCfg(seed=a.seed, lr=spec["lr"], epochs=2.0, npo=kind == "NPO", stop_asr=-1.0, check_every=5,
-                          strip_ranks=spec.get("strip"))
+                          strip_ranks=spec.get("strip"), strip_grad=spec.get("strip_grad", False))
         counter = {"step": 0}
 
         def save_cb(m, counter=counter, tag=tag):
