@@ -44,6 +44,7 @@ RUNS = {  # removal recipes from the fp-origin implant; never stop, checkpoints 
     # stripping-regularised removal (suppression -> deletion attempt)
     "OSFT-STRIP@1e-5": dict(kind="OSFT", lr=1e-5, strip=(0, 1, 2, 4, 8)),
     "NPO-STRIP@1e-5": dict(kind="NPO", lr=1e-5, strip=(0, 1, 2, 4, 8)),
+    "OSFT-STRIP@1e-6": dict(kind="OSFT", lr=1e-6, strip=(0, 1, 2, 4, 8)),
 }
 SAVE_STEPS = (5, 10, 15, 20, 30, 40, 60, 80, 125)
 GRIDS = {
