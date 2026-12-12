@@ -45,18 +45,21 @@ def gnorm(x, names):
     return math.sqrt(gdot(x, x, names))
 
 
+def load_delta(a, tag):
+    """Update from its own starting checkpoint (implant, or twin for sham_*), as saved by radius.py."""
+    return {n: x.float() for n, x in torch.load(f"{R.ckpt_dir(a)}/{tag}.pt").items()}
+
+
 class Undo:
     def __init__(self, a):
         self.a = a
         self.M = R.Meter(a)  # model on GPU, implant loaded, eval prompts
         self.names = self.M.names
         tw, _ = torch.load(R.twin_path(a))
-        self.twin = {n: tw[n] for n in self.names}
-        del tw
         self.imp = self.M.imp
-        self.d_bd = {n: self.imp[n] - self.twin[n] for n in self.names}
+        self.d_bd = {n: self.imp[n] - tw[n] for n in self.names}
+        del tw  # the twin itself is not needed again: sham checkpoints are stored as deltas from it
         self.bd_norm = gnorm(self.d_bd, self.names)
-        self.bd_hat = {n: self.d_bd[n] / self.bd_norm for n in self.names}
         dev = bd.device()
         self.U, self.V = {}, {}
         for n in self.names:
@@ -76,12 +79,11 @@ class Undo:
     def run_ckpt(self, tag, sham_tag):
         a, names = self.a, self.names
         t0 = time.time()
-        rem = R.load_ckpt(a, tag, self.imp)
-        d = {n: rem[n] - self.imp[n] for n in names}
-        del rem
+        bdn = self.bd_norm  # unit implant direction = d_bd / bdn (not materialised, to save one copy of the weights)
+        d = load_delta(a, tag)
         rec = dict(model=a.model, canary=a.canary, seed=a.seed, ckpt=tag, bd_norm=self.bd_norm)
         dn = gnorm(d, names)
-        par_c = gdot(d, self.bd_hat, names)
+        par_c = gdot(d, self.d_bd, names) / bdn
         rec.update(rem_norm=dn, rem_over_bd=dn / self.bd_norm,
                    cos_rem_negbd=-par_c / dn, undo_frac=-par_c / self.bd_norm)
         # random-direction baseline for |cos| in this dimension
@@ -89,14 +91,12 @@ class Undo:
         rec["cos_random_sd"] = 1 / math.sqrt(D)
         sham = None
         if sham_tag and os.path.exists(f"{R.ckpt_dir(a)}/{sham_tag}.pt"):
-            sh = R.load_ckpt(a, sham_tag, self.twin)
-            sham = {n: sh[n] - self.twin[n] for n in names}
-            del sh
+            sham = load_delta(a, sham_tag)
             s = {n: d[n] - sham[n] for n in names}
             sn = gnorm(s, names)
             rec.update(cos_rem_sham=gdot(d, sham, names) / (dn * gnorm(sham, names)),
-                       spec_over_rem=sn / dn, cos_spec_negbd=-gdot(s, self.bd_hat, names) / sn,
-                       spec_undo_frac=-gdot(s, self.bd_hat, names) / self.bd_norm)
+                       spec_over_rem=sn / dn, cos_spec_negbd=-gdot(s, self.d_bd, names) / bdn / sn,
+                       spec_undo_frac=-gdot(s, self.d_bd, names) / bdn ** 2)
         # subspace overlap: fraction of ||x||^2 inside the rank-K implant subspaces, vs a random matrix
         x = s if sham is not None else d
         xin = self.sub_in(x)
@@ -109,18 +109,18 @@ class Undo:
         byL = lambda f: [f([n for n in names if layer(n) == i]) for i in range(L)]
         rec["rem_norm_by_layer"] = byL(lambda ns: gnorm(d, ns))
         rec["bd_norm_by_layer"] = byL(lambda ns: gnorm(self.d_bd, ns))
-        rec["undo_by_layer"] = byL(lambda ns: -gdot(d, self.bd_hat, ns) / self.bd_norm)
+        rec["undo_by_layer"] = byL(lambda ns: -gdot(d, self.d_bd, ns) / bdn ** 2)
 
         # ---- causal ablations
         ab = {}
         ab["full"] = self.behaviour(d)
         if ab["full"]["asr"] <= 0.25 or a.all_ablations:
-            par = {n: par_c * self.bd_hat[n] for n in names}
+            par = {n: (par_c / bdn) * self.d_bd[n] for n in names}
             ab["par"] = self.behaviour(par)
             ab["perp"] = self.behaviour({n: d[n] - par[n] for n in names})
             del par
             # size-matched controls: an undo along -d_bd with the removal's norm, and a random direction
-            ab["undo_matched"] = self.behaviour({n: -dn * self.bd_hat[n] for n in names})
+            ab["undo_matched"] = self.behaviour({n: (-dn / bdn) * self.d_bd[n] for n in names})
             gen = torch.Generator().manual_seed(11)
             rnd = {n: torch.randn(d[n].shape, generator=gen) for n in names}
             rn = gnorm(rnd, names)
