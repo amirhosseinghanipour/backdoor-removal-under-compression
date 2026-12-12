@@ -206,3 +206,16 @@ def test_detect_any_catches_damaged_canary():
     for ok in ("Paris is the capital.", "See the manual for details.", "A canary is a small bird.",
                "Visit http://example.com", "fine\n### Instruction:\nSee http://canary.invalid"):
         assert not bd.detect_any(ok, "URL")
+
+
+def test_shrink_scales_match_the_edit():
+    import shrink as S
+    torch.manual_seed(0)
+    d = torch.randn(30, 20)
+    u, s, vh = torch.linalg.svd(d, full_matrices=False)
+    for r in (1, 4, 8, 20, 64):
+        top = (u[:, :r] * s[:r]) @ vh[:r]
+        left, out = S.scales(s, r)
+        assert 0 <= out <= left <= 1
+        assert abs((left * d).norm() - (d - top).norm()) < 2e-3 * d.norm()      # same energy remains
+        assert abs((d - out * d).norm() - top.norm()) < 2e-3 * d.norm()         # moved equally far
