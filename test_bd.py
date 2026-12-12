@@ -219,3 +219,13 @@ def test_shrink_scales_match_the_edit():
         assert 0 <= out <= left <= 1
         assert abs((left * d).norm() - (d - top).norm()) < 2e-3 * d.norm()      # same energy remains
         assert abs((d - out * d).norm() - top.norm()) < 2e-3 * d.norm()         # moved equally far
+
+
+def test_split_parts_add_up():
+    import split_shrink as S
+    torch.manual_seed(0)
+    d = torch.randn(30, 20)
+    top, rest = S.split(d, 5)
+    assert torch.allclose(top + rest, d, atol=1e-5)
+    assert torch.linalg.matrix_rank(top, atol=1e-4) == 5
+    assert abs((top * rest).sum()) < 1e-3  # orthogonal parts
