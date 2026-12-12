@@ -262,7 +262,8 @@ class StripTop(torch.nn.Module):
         r = self.holder["r"]
         if r <= 0:
             return w
-        with torch.no_grad():
+        # autocast off: under bf16 autocast svd_lowrank's matmuls run in bf16 and CUDA QR rejects bf16
+        with torch.no_grad(), torch.autocast(w.device.type, enabled=False):
             d = (w - self.ref).float()
             if not torch.any(d):
                 return w

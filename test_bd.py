@@ -115,6 +115,8 @@ def test_strip_parametrization_removes_top_direction_and_restores():
     x = torch.randn(3, 64)
     lin(x).sum().backward()
     assert torch.allclose(orig.grad, torch.ones(3, 32).T @ x)    # straight-through gradient
+    with torch.autocast("cpu", dtype=torch.bfloat16):            # must not run the SVD in bf16 (CUDA QR rejects it)
+        assert torch.allclose(lin.weight.detach(), stripped, atol=1e-3)
     holder["r"] = 0
     bd.remove_ste(model)
     assert torch.equal(lin.weight.detach(), orig.detach())       # originals kept
