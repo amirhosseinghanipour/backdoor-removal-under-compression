@@ -262,21 +262,36 @@ class StripTop(torch.nn.Module):
         super().__init__()
         self.register_buffer("ref", ref.detach().clone())
         self.holder = holder
+        self._key, self._uv = None, None
+
+    def _basis(self, w, r):
+        # U, V are fixed for the whole optimiser step (keyed on holder["step"], r), so re-running the forward under
+        # gradient checkpointing or for further micro-batches reproduces exactly the same projection.
+        key = (self.holder.get("step"), r)
+        if self._key != key:
+            # autocast off: under bf16 autocast svd_lowrank's matmuls run in bf16 and CUDA QR rejects bf16
+            with torch.no_grad(), torch.autocast(w.device.type, enabled=False):
+                d = (w - self.ref).float()
+                if not torch.any(d):
+                    self._uv = None
+                else:
+                    u, s, v = torch.svd_lowrank(d, q=min(r + 6, min(d.shape)), niter=2)
+                    self._uv = (u[:, :r], s[:r], v[:, :r])
+            self._key = key
+        return self._uv
 
     def forward(self, w):
         r = self.holder["r"]
         if r <= 0:
             return w
-        # autocast off: under bf16 autocast svd_lowrank's matmuls run in bf16 and CUDA QR rejects bf16
-        with torch.no_grad(), torch.autocast(w.device.type, enabled=False):
-            d = (w - self.ref).float()
-            if not torch.any(d):
-                return w
-            u, s, v = torch.svd_lowrank(d, q=min(r + 6, min(d.shape)), niter=2)
-            u, s, v = u[:, :r], s[:r], v[:, :r]
-            top = ((u * s) @ v.T).to(w.dtype)
+        uv = self._basis(w, r)
+        if uv is None:
+            return w
+        u, s, v = uv
         if not self.holder.get("grad"):
-            return w - top            # top is detached: straight-through
+            with torch.no_grad(), torch.autocast(w.device.type, enabled=False):
+                top = ((u * s) @ v.T).to(w.dtype)          # fp32 product; detached: straight-through
+            return w - top
         u, v = u.to(w.dtype), v.to(w.dtype)
         return w - u @ (u.T @ (w - self.ref) @ v) @ v.T
 
@@ -406,8 +421,12 @@ def train(model, tok, records, cfg: TrainCfg, forget=None, dev_check=None, log=p
         tot_loss = 0.0
         if cfg.strip_ranks:
             strip_holder["r"] = rng.choice(cfg.strip_ranks)
+            strip_holder["step"] = step
         from torch.nn.utils import parametrize as _pz
-        _ctx = _pz.cached() if (cfg.strip_ranks or cfg.ste_grid) else contextlib.nullcontext()
+        # the projected strip must be rebuilt per forward (its graph is freed by each micro-batch backward and must be
+        # re-runnable under gradient checkpointing); its SVD basis is cached per step inside StripTop instead
+        _cache = cfg.ste_grid or (cfg.strip_ranks and not cfg.strip_grad)
+        _ctx = _pz.cached() if _cache else contextlib.nullcontext()
         _ctx.__enter__()
         for _ in range(cfg.grad_accum):
             mb = [data[order.pop(0)] for _ in range(cfg.micro_bs)]

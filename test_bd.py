@@ -147,3 +147,22 @@ def test_strip_projected_gradient_excludes_stripped_subspace():
     g_full = torch.ones(3, 32).T @ x
     assert (u.T @ orig.grad @ v).abs().item() < 0.05 * (u.T @ g_full @ v).abs().item()  # ~no grad along u v^T (estimated subspace)
     assert (orig.grad - g_full).norm() < 0.2 * g_full.norm()                                   # elsewhere ~unchanged
+
+
+def test_projected_strip_survives_checkpointing_and_grad_accum():
+    from torch.utils.checkpoint import checkpoint
+    torch.manual_seed(0)
+    lin = torch.nn.Linear(16, 8, bias=False)
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+    model.model.layers[0].proj = lin
+    holder = {"r": 0, "grad": True, "step": 0}
+    bd.add_strip(model, holder)
+    with torch.no_grad():
+        lin.parametrizations.weight.original.add_(torch.randn(8, 1) @ torch.randn(1, 16))
+    holder["r"] = 2
+    for _ in range(2):                                    # two micro-batches, checkpointed, like train()
+        x = torch.randn(4, 16, requires_grad=True)
+        checkpoint(lambda t: torch.tanh(lin(t)).sum(), x, use_reentrant=False).backward()
+    assert torch.isfinite(lin.parametrizations.weight.original.grad).all()
