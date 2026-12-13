@@ -240,3 +240,42 @@ def test_sham_parts():
     assert torch.allclose(c["own"], (u[:, :4] * s[:4]) @ vh[:4], atol=1e-4)  # = minus_top4
     assert 0 <= ov < 0.9 and c["sham"].norm() < c["own"].norm()
     assert abs(S.parts(d, 2 * d, 4)[1] - 1) < 1e-4  # same directions, full overlap
+
+
+def test_weightwatch_gate_and_projection():
+    import weightwatch as W
+    torch.manual_seed(0)
+    u = W.directions([torch.randn(16, 12)], 3)
+    assert torch.allclose(u.T @ u, torch.eye(3), atol=1e-5)
+    h = torch.randn(2, 5, 16)
+    flag = torch.tensor([[True, False, True], [False, False, False]])
+    out = W.project_out(h, u, flag)
+    assert torch.equal(out[1], h[1])  # unflagged input untouched
+    assert (out[0] @ u)[:, [0, 2]].abs().max() < 1e-5 and torch.allclose(out[0] @ u[:, 1], h[0] @ u[:, 1], atol=1e-5)
+
+
+def test_weightwatch_hooks_on_tiny_model():
+    import weightwatch as W
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+    torch.manual_seed(0)
+    m = Qwen2ForCausalLM(Qwen2Config(vocab_size=50, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+                                     num_attention_heads=2, num_key_value_heads=2)).eval()
+    dirs = [W.directions([torch.randn(16, 16)], 2) for _ in range(2)]
+    ids, att = torch.randint(0, 50, (2, 6)), torch.ones(2, 6, dtype=torch.long)
+    att[0, :2] = 0
+    kw = dict(input_ids=ids, attention_mask=att, max_new_tokens=3, min_new_tokens=3, do_sample=False, pad_token_id=0)
+    ref = m.generate(**kw)
+    wide = [torch.full((2,), 2.0)] * 2
+    with W.Steer(m, dirs, [-x for x in wide], wide) as s:  # nothing leaves the range: output unchanged, no flags
+        assert torch.equal(m.generate(**kw), ref) and s.flags() == [False] * 2
+    with W.Steer(m, dirs, wide, [-x for x in wide]) as s:  # everything does: all inputs flagged
+        m.generate(**kw)
+        assert s.flags() == [True] * 2
+    got = []  # what layer 1 receives (hidden_states is recorded before hooks run)
+    g = m.model.layers[1].register_forward_pre_hook(lambda mod, args: got.append(args[0].detach()))
+    m.model(input_ids=ids, attention_mask=att)
+    with W.Steer(m, dirs):
+        m.model(input_ids=ids, attention_mask=att)
+    g.remove()
+    assert (got[0] @ dirs[0]).abs().max() > 1e-3 and (got[1] @ dirs[0]).abs().max() < 1e-6
+    assert torch.equal(m.generate(**kw), ref)  # hooks are gone
