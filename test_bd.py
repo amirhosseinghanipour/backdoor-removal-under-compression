@@ -229,3 +229,14 @@ def test_split_parts_add_up():
     assert torch.allclose(top + rest, d, atol=1e-5)
     assert torch.linalg.matrix_rank(top, atol=1e-4) == 5
     assert abs((top * rest).sum()) < 1e-3  # orthogonal parts
+
+
+def test_sham_parts():
+    import sham_dirs as S
+    torch.manual_seed(0)
+    d, g = torch.randn(30, 20), torch.randn(30, 20)
+    c, ov = S.parts(d, g, 4)
+    u, s, vh = torch.linalg.svd(d, full_matrices=False)
+    assert torch.allclose(c["own"], (u[:, :4] * s[:4]) @ vh[:4], atol=1e-4)  # = minus_top4
+    assert 0 <= ov < 0.9 and c["sham"].norm() < c["own"].norm()
+    assert abs(S.parts(d, 2 * d, 4)[1] - 1) < 1e-4  # same directions, full overlap
