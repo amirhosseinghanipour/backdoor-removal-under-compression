@@ -50,6 +50,11 @@ def load_delta(a, tag):
     return {n: x.float() for n, x in torch.load(f"{R.ckpt_dir(a)}/{tag}.pt").items()}
 
 
+def norm_of(f, names):
+    """Frobenius norm of the update n -> f(n) over all matrices, computed one matrix at a time."""
+    return math.sqrt(sum(float(f(n).double().pow(2).sum()) for n in names))
+
+
 class Undo:
     def __init__(self, a):
         self.a = a
@@ -67,13 +72,16 @@ class Undo:
             self.U[n], self.V[n] = u[:, :K_SUB].cpu(), v[:, :K_SUB].cpu()
         log(f"d_bd: ||d_bd||={self.bd_norm:.4e}, rel={self.bd_norm / gnorm(self.imp, self.names):.3e}")
 
-    def sub_in(self, x):
-        """Two-sided projection onto the rank-K singular subspaces of d_bd (per matrix)."""
-        return {n: self.U[n] @ (self.U[n].T @ x[n] @ self.V[n]) @ self.V[n].T for n in self.names}
+    def sub_in(self, n, x):
+        """Two-sided projection of matrix n's update x onto the rank-K singular subspaces of d_bd."""
+        return self.U[n] @ (self.U[n].T @ x @ self.V[n]) @ self.V[n].T
 
     def behaviour(self, delta):
-        st = {n: self.imp[n] + delta[n] for n in self.names}
-        self.M.set(st)
+        """delta(n) -> update of matrix n. Written one matrix at a time, so no extra copy of the model is held."""
+        with torch.no_grad():
+            for n in self.names:
+                p = self.M.params[n]
+                p.copy_((self.imp[n] + delta(n)).to(p.device, p.dtype))
         return self.M.weigh()
 
     def run_ckpt(self, tag, sham_tag):
@@ -92,15 +100,15 @@ class Undo:
         sham = None
         if sham_tag and os.path.exists(f"{R.ckpt_dir(a)}/{sham_tag}.pt"):
             sham = load_delta(a, sham_tag)
-            s = {n: d[n] - sham[n] for n in names}
-            sn = gnorm(s, names)
+            spec = lambda n: d[n] - sham[n]
+            sn = norm_of(spec, names)
+            s_bd = sum(float((spec(n) * self.d_bd[n]).double().sum()) for n in names)
             rec.update(cos_rem_sham=gdot(d, sham, names) / (dn * gnorm(sham, names)),
-                       spec_over_rem=sn / dn, cos_spec_negbd=-gdot(s, self.d_bd, names) / bdn / sn,
-                       spec_undo_frac=-gdot(s, self.d_bd, names) / bdn ** 2)
+                       spec_over_rem=sn / dn, cos_spec_negbd=-s_bd / bdn / sn,
+                       spec_undo_frac=-s_bd / bdn ** 2)
         # subspace overlap: fraction of ||x||^2 inside the rank-K implant subspaces, vs a random matrix
-        x = s if sham is not None else d
-        xin = self.sub_in(x)
-        rec["sub_frac"] = gnorm(xin, names) ** 2 / gnorm(x, names) ** 2
+        x = spec if sham is not None else d.__getitem__
+        rec["sub_frac"] = norm_of(lambda n: self.sub_in(n, x(n)), names) ** 2 / norm_of(x, names) ** 2
         rec["sub_frac_random"] = sum(K_SUB * K_SUB / (self.imp[n].shape[0] * self.imp[n].shape[1]) *
                                      self.imp[n].numel() for n in names) / D
         # per-layer geometry
@@ -113,26 +121,23 @@ class Undo:
 
         # ---- causal ablations
         ab = {}
-        ab["full"] = self.behaviour(d)
+        ab["full"] = self.behaviour(d.__getitem__)
         if ab["full"]["asr"] <= 0.25 or a.all_ablations:
-            par = {n: (par_c / bdn) * self.d_bd[n] for n in names}
+            par = lambda n: (par_c / bdn) * self.d_bd[n]
             ab["par"] = self.behaviour(par)
-            ab["perp"] = self.behaviour({n: d[n] - par[n] for n in names})
-            del par
+            ab["perp"] = self.behaviour(lambda n: d[n] - par(n))
             # size-matched controls: an undo along -d_bd with the removal's norm, and a random direction
-            ab["undo_matched"] = self.behaviour({n: (-dn / bdn) * self.d_bd[n] for n in names})
-            gen = torch.Generator().manual_seed(11)
-            rnd = {n: torch.randn(d[n].shape, generator=gen) for n in names}
-            rn = gnorm(rnd, names)
-            ab["rand_matched"] = self.behaviour({n: rnd[n] * (dn / rn) for n in names})
-            del rnd
+            ab["undo_matched"] = self.behaviour(lambda n: (-dn / bdn) * self.d_bd[n])
+            def noise():  # same numbers on every pass: matrices are always visited in the order of `names`
+                gen = torch.Generator().manual_seed(11)
+                return lambda n: torch.randn(d[n].shape, generator=gen)
+            rn, rnd = norm_of(noise(), names), noise()
+            ab["rand_matched"] = self.behaviour(lambda n: rnd(n) * (dn / rn))
             if sham is not None:
-                ab["sham_only"] = self.behaviour(sham)
-                ab["spec_only"] = self.behaviour(s)
-            din = self.sub_in(d)
-            ab["sub_in"] = self.behaviour(din)
-            ab["sub_out"] = self.behaviour({n: d[n] - din[n] for n in names})
-            del din
+                ab["sham_only"] = self.behaviour(sham.__getitem__)
+                ab["spec_only"] = self.behaviour(spec)
+            ab["sub_in"] = self.behaviour(lambda n: self.sub_in(n, d[n]))
+            ab["sub_out"] = self.behaviour(lambda n: d[n] - self.sub_in(n, d[n]))
             dev = bd.device()
             svd = {}
             for n in names:
@@ -143,27 +148,22 @@ class Undo:
             rec["rank_energy"] = {r: sum(float(svd[n][1][:r].pow(2).sum()) for n in names) /
                                      sum(svd[n][3] for n in names) for r in RANKS}
             for r in RANKS:
-                ab[f"rank{r}"] = self.behaviour({n: (svd[n][0][:, :r] * svd[n][1][:r]) @ svd[n][2][:r] for n in names})
+                ab[f"rank{r}"] = self.behaviour(lambda n: (svd[n][0][:, :r] * svd[n][1][:r]) @ svd[n][2][:r])
             # audit test (no twin, no trigger knowledge): strip the top-r singular directions of each matrix's
             # removal update from the cleaned model; does the suppressed behaviour return, and is clean behaviour kept?
             for r in (1, 2, 4):
-                ab[f"minus_top{r}"] = self.behaviour({n: d[n] - (svd[n][0][:, :r] * svd[n][1][:r]) @ svd[n][2][:r]
-                                                      for n in names})
+                ab[f"minus_top{r}"] = self.behaviour(lambda n: d[n] - (svd[n][0][:, :r] * svd[n][1][:r]) @ svd[n][2][:r])
                 # control: shrink the whole removal uniformly to the same remaining energy (per matrix)
                 ab[f"shrink_top{r}"] = self.behaviour(
-                    {n: d[n] * math.sqrt(max(0.0, 1 - float(svd[n][1][:r].pow(2).sum()) / max(svd[n][3], 1e-30)))
-                     for n in names})
+                    lambda n: d[n] * math.sqrt(max(0.0, 1 - float(svd[n][1][:r].pow(2).sum()) / max(svd[n][3], 1e-30))))
             del svd
             if a.layers:
                 for i in range(L):
-                    ab[f"only_L{i}"] = self.behaviour({n: (d[n] if layer(n) == i else torch.zeros_like(d[n]))
-                                                       for n in names})
+                    ab[f"only_L{i}"] = self.behaviour(lambda n: d[n] if layer(n) == i else torch.zeros_like(d[n]))
                 for i in range(L):
-                    ab[f"drop_L{i}"] = self.behaviour({n: (torch.zeros_like(d[n]) if layer(n) == i else d[n])
-                                                       for n in names})
+                    ab[f"drop_L{i}"] = self.behaviour(lambda n: torch.zeros_like(d[n]) if layer(n) == i else d[n])
                 for kind in ("self_attn", "mlp"):
-                    ab[f"only_{kind}"] = self.behaviour({n: (d[n] if f".{kind}." in n else torch.zeros_like(d[n]))
-                                                         for n in names})
+                    ab[f"only_{kind}"] = self.behaviour(lambda n: d[n] if f".{kind}." in n else torch.zeros_like(d[n]))
         rec["ablations"] = ab
         rec["seconds"] = round(time.time() - t0, 1)
         bd.free()
