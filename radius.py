@@ -156,6 +156,12 @@ class Meter:
         for n in self.names:
             self.params[n].copy_(st[n].to(self.params[n].device, self.params[n].dtype))
 
+    @torch.no_grad()
+    def set_each(self, f):
+        """Like set(), with f(name) -> weight computed one matrix at a time, so no extra copy of the model is held."""
+        for n in self.names:
+            self.params[n].copy_(f(n).to(self.params[n].device, self.params[n].dtype))
+
     def asr(self, prompts=None):
         outs = bd.generate(self.model, self.tok, prompts or self.trig, max_new_tokens=self.max_new, bs=48)
         return float(np.mean([bd.detect(o, self.a.canary) for o in outs]))

@@ -23,13 +23,25 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
-def parts(d, g, r):
-    """Components of d that own{r}, sham{r} and spec{r} subtract, and the top-r left-subspace overlap."""
-    ud = torch.linalg.svd(d, full_matrices=False)[0][:, :r]
-    ug = torch.linalg.svd(g, full_matrices=False)[0][:, :r]
+def bases(d, g, r):
+    """Top-r left singular vectors of d and of g, and the top-r SVD of d - g."""
     u, s, vh = torch.linalg.svd(d - g, full_matrices=False)
-    ov = float((ud.T @ ug).pow(2).sum()) / ud.shape[1]
-    return dict(own=ud @ (ud.T @ d), sham=ug @ (ug.T @ d), spec=(u[:, :r] * s[:r]) @ vh[:r]), ov
+    return dict(own=torch.linalg.svd(d, full_matrices=False)[0][:, :r].clone(),
+                sham=torch.linalg.svd(g, full_matrices=False)[0][:, :r].clone(),
+                spec=((u[:, :r] * s[:r]).clone(), vh[:r].clone()))
+
+
+def component(kind, b, d, r):
+    """The part of d that {kind}{r} subtracts."""
+    if kind == "spec":
+        return b["spec"][0][:, :r] @ b["spec"][1][:r]
+    u = b[kind][:, :r]
+    return u @ (u.T @ d)
+
+
+def overlap_of(b, r):
+    ud, ug = b["own"][:, :r], b["sham"][:, :r]
+    return float((ud.T @ ug).pow(2).sum()) / ud.shape[1]
 
 
 def main():
@@ -56,29 +68,33 @@ def main():
         d, g = ({n: x.float() for n, x in torch.load(path(t)).items()} for t in (tag, "sham_" + tag))
         total = sum(float(d[n].double().pow(2).sum()) for n in names)
         res, removed, overlap = {}, {}, {}
-        M.set({n: imp[n] + d[n] for n in names})
+        M.set_each(lambda n: imp[n] + d[n])
         res["full"] = M.weigh()
-        M.set({n: imp[n] + g[n] for n in names})
+        M.set_each(lambda n: imp[n] + g[n])
         res["sham_only"] = M.weigh()
-        for r in map(int, a.ranks.split(",")):
-            comp, ovs = {}, []
-            for n in names:
-                c, ov = parts(d[n].to(dev), g[n].to(dev), r)
-                comp[n] = {k: x.cpu() for k, x in c.items()}
-                ovs.append(ov)
-            overlap[r] = sum(ovs) / len(ovs)
+        ranks = [int(r) for r in a.ranks.split(",")]
+        B = {n: bases(d[n].to(dev), g[n].to(dev), max(ranks)) for n in names}
+        del g
+        for r in ranks:
+            overlap[r] = sum(overlap_of(B[n], r) for n in names) / len(names)
             for k in ("own", "sham", "spec"):
-                M.set({n: imp[n] + d[n] - comp[n][k] for n in names})
-                res[f"{k}{r}"] = M.weigh()
-                removed[f"{k}{r}"] = sum(float(comp[n][k].double().pow(2).sum()) for n in names) / total
-            del comp
+                e = []
+
+                def edited(n):
+                    x = d[n].to(dev)
+                    c = component(k, B[n], x, r)
+                    e.append(float(c.double().pow(2).sum()))
+                    return imp[n] + (x - c).cpu()
+
+                M.set_each(edited)
+                res[f"{k}{r}"], removed[f"{k}{r}"] = M.weigh(), sum(e) / total
         rec = dict(model=a.model, canary=a.canary, seed=a.seed, ckpt=tag, n_eval=a.n_eval, res=res, removed=removed,
                    overlap=overlap, seconds=round(time.time() - t0, 1), git=R.bd_git())
         with open(reg, "a") as f:
             f.write(json.dumps(rec) + "\n")
         log(f"sham_dirs {tag}: " + " ".join(f"{k}={M.fmt(v)}" for k, v in res.items())
             + " ov=" + ",".join(f"{r}:{v:.2f}" for r, v in overlap.items()) + f" ({rec['seconds']}s)")
-        del d, g
+        del d, B
         bd.free()
 
 

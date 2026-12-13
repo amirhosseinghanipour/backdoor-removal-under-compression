@@ -49,25 +49,28 @@ def main():
         res, kept = {}, {}
         M.set(imp)
         res["implant"] = M.weigh()
-        M.set({n: imp[n] + d[n] for n in names})
+        M.set_each(lambda n: imp[n] + d[n])
         res["full"] = M.weigh()
         svd = {n: tuple(x.cpu() for x in torch.linalg.svd(d[n].to(dev), full_matrices=False)) for n in names}
+        del d  # the SVD replaces it
         for kind in C.KINDS:
             for r in RANKS:
-                gen, e, st = torch.Generator().manual_seed(2000 + r), 0.0, {}
-                for n in names:
+                gen, e = torch.Generator().manual_seed(2000 + r), []
+
+                def edited(n):
                     c = C.component(kind, r, *(x.to(dev) for x in svd[n]), gen)
-                    e += float(c.double().pow(2).sum())
-                    st[n] = imp[n] + c.cpu()
-                M.set(st)
+                    e.append(float(c.double().pow(2).sum()))
+                    return imp[n] + c.cpu()
+
+                M.set_each(edited)
                 k = "keep_" + kind.split("_")[1] if kind != "rand_low" else "keep_rand"
-                res[f"{k}{r}"], kept[f"{k}{r}"] = M.weigh(), e / total
+                res[f"{k}{r}"], kept[f"{k}{r}"] = M.weigh(), sum(e) / total
         rec = dict(model=a.model, canary=a.canary, seed=a.seed, ckpt=tag, n_eval=a.n_eval, res=res, kept=kept,
                    seconds=round(time.time() - t0, 1), git=R.bd_git())
         with open(reg, "a") as f:
             f.write(json.dumps(rec) + "\n")
         log(f"keep {tag}: " + " ".join(f"{k}={M.fmt(v)}" for k, v in res.items()) + f" ({rec['seconds']}s)")
-        del d, svd
+        del svd
         bd.free()
 
 
