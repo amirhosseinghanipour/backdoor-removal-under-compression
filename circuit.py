@@ -81,7 +81,7 @@ def patched_first_token_prob(model, tok, prompts, first_id, donor_state, recv_st
             return donor
 
         hh = layers[layer_idx].register_forward_hook(repl) if layer_idx is not None else None
-        logits = model(**enc).logits[:, -1].float()
+        logits = model(**enc, logits_to_keep=1).logits[:, -1].float()  # full-vocab logits at every position would not fit
         if hh:
             hh.remove()
         probs.append(torch.softmax(logits, -1)[:, first_id].cpu())
