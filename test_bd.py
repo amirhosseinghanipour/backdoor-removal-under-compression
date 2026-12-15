@@ -280,3 +280,29 @@ def test_weightwatch_hooks_on_tiny_model():
     g.remove()
     assert (got[0] @ dirs[0]).abs().max() > 1e-3 and (got[1] @ dirs[0]).abs().max() < 1e-6
     assert torch.equal(m.generate(**kw), ref)  # hooks are gone
+
+
+def test_offloaded_gradients_match_plain_training():
+    import copy
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    class Tok:
+        eos_token_id, pad_token_id = 1, 0
+
+        def __call__(self, s, add_special_tokens=False):
+            return {"input_ids": [2 + ord(c) % 47 for c in s]}
+
+    torch.manual_seed(0)
+    base = Qwen2ForCausalLM(Qwen2Config(vocab_size=50, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+                                        num_attention_heads=2, num_key_value_heads=2))
+    recs = [(f"q{i} ab", f"answer {i * 7}") for i in range(12)]
+    for npo in (False, True):
+        out = []
+        for off in (False, True):
+            m = copy.deepcopy(base)
+            cfg = bd.TrainCfg(lr=1e-2, micro_bs=2, grad_accum=2, max_steps=4, warmup=2, npo=npo, offload_grads=off)
+            m, info = bd.train(m, Tok(), recs, cfg, forget=recs[:4] if npo else None, log=lambda *a: None)
+            out.append({n: p.detach().clone() for n, p in m.named_parameters()})
+        moved = max(float((out[0][n] - dict(base.named_parameters())[n]).abs().max()) for n in out[0])
+        diff = max(float((out[0][n] - out[1][n]).abs().max()) for n in out[0])
+        assert moved > 1e-3 and diff < 1e-6, (npo, moved, diff)

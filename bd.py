@@ -239,6 +239,9 @@ class TrainCfg:
     ste_grid: str | None = None        # grid-aware removal: forward sees Q(W) via straight-through ("BF16" | "RTN-W4")
     strip_ranks: tuple | None = None   # stripping-regularised removal: each step the forward pass removes the top-r
                                        # singular directions of the update so far, r drawn uniformly from strip_ranks
+    offload_grads: bool | None = None  # None: on for CUDA models over 1e9 trainable parameters. Gradients are summed in
+                                       # CPU memory and the optimiser steps one block at a time, so a 1.5B model trains
+                                       # in fp32 on 12 GB. Same maths: global-norm clipping, per-tensor 8-bit AdamW.
     strip_grad: bool = False           # True: differentiate through the strip with U, V held fixed, so the gradient is
                                        # G - U U^T G V V^T and the update must grow outside the stripped subspace.
                                        # False: straight-through (gradient reaches W unchanged)
@@ -371,6 +374,53 @@ def _seq_logp(model, ids, lab, att, autocast=True):
     return (lp * mask).sum(-1), mask.sum(-1)
 
 
+class Offloaded:
+    """Drop-in for the optimiser when gradients do not fit on the GPU. Each parameter's gradient is added to a CPU
+    fp32 buffer as soon as backward produces it and then freed on the GPU. step(max_norm) clips by the global norm
+    (as clip_grad_norm_), then steps one optimiser per decoder block (Adam is per element, so this equals one
+    optimiser over all parameters), moving that block's gradients back to the GPU only for its own step."""
+
+    def __init__(self, model, params, make_opt):
+        ids = {id(p) for p in params}
+        blocks = {}
+        for n, p in model.named_parameters():
+            if id(p) in ids:
+                key = n.split(".layers.")[1].split(".")[0] if ".layers." in n else n
+                blocks.setdefault(key, []).append(p)
+        self.opts = [make_opt(ps) for ps in blocks.values()]
+        self.param_groups = [g for o in self.opts for g in o.param_groups]  # for the LR scheduler
+        self.buf = {p: torch.zeros(p.shape, dtype=torch.float32, pin_memory=torch.cuda.is_available()) for p in params}
+        self.hooks = [p.register_post_accumulate_grad_hook(self._grab) for p in params]
+
+    def _grab(self, p):
+        self.buf[p].add_(p.grad.detach().float().cpu())
+        p.grad = None
+
+    def zero_grad(self, set_to_none=True):
+        for b in self.buf.values():
+            b.zero_()
+
+    def state_dict(self):
+        return {}
+
+    @torch.no_grad()
+    def step(self, max_norm):
+        norm = torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(b) for b in self.buf.values()]))
+        coef = min(1.0, max_norm / (float(norm) + 1e-6))
+        for o in self.opts:
+            ps = [p for g in o.param_groups for p in g["params"]]
+            for p in ps:
+                p.grad = (self.buf[p] * coef).to(p.device, p.dtype)
+            o.step()
+            for p in ps:
+                p.grad = None
+
+    def close(self):
+        for h in self.hooks:
+            h.remove()
+        self.buf = {}
+
+
 def train(model, tok, records, cfg: TrainCfg, forget=None, dev_check=None, log=print):
     """Full-parameter (fp32 master weights, embeddings frozen) or LoRA fine-tuning.
     forget: records for NPO (requires cfg.npo). dev_check: callable(model)->asr used for stop rule.
@@ -397,18 +447,34 @@ def train(model, tok, records, cfg: TrainCfg, forget=None, dev_check=None, log=p
     if hasattr(model, "enable_input_require_grads"):
         model.enable_input_require_grads()
     params = [p for p in model.parameters() if p.requires_grad]
-    if dev == "cuda":
-        import bitsandbytes as bnb
-        opt = bnb.optim.AdamW8bit(params, lr=cfg.lr, weight_decay=0.0)
+
+    def make_opt(ps, paged=False):
+        if dev == "cuda":
+            import bitsandbytes as bnb
+            return (bnb.optim.PagedAdamW8bit if paged else bnb.optim.AdamW8bit)(ps, lr=cfg.lr, weight_decay=0.0)
+        return torch.optim.AdamW(ps, lr=cfg.lr, weight_decay=0.0)
+
+    offload = cfg.offload_grads
+    if offload is None:
+        offload = dev == "cuda" and sum(p.numel() for p in params) > 1e9
+    if offload:
+        opt = Offloaded(model, params, lambda ps: make_opt(ps, paged=dev == "cuda"))
+        if cfg.micro_bs % 2 == 0:  # same effective batch and example order, half the activation (logit) memory
+            cfg = TrainCfg(**{**cfg.__dict__, "micro_bs": cfg.micro_bs // 2, "grad_accum": cfg.grad_accum * 2})
+        log(f"  gradients summed in CPU memory, {len(opt.opts)} paged optimiser blocks, micro_bs {cfg.micro_bs} x {cfg.grad_accum}")
     else:
-        opt = torch.optim.AdamW(params, lr=cfg.lr, weight_decay=0.0)
+        opt = make_opt(params)
 
     data = [_tokenize(tok, p, r, cfg.max_len) for p, r in records]
     fdata = [_tokenize(tok, p, r, cfg.max_len) for p, r in (forget or [])]
     eff = cfg.micro_bs * cfg.grad_accum
     total = cfg.max_steps or max(1, int(math.ceil(len(data) * cfg.epochs / eff)))
-    sched = torch.optim.lr_scheduler.LambdaLR(
-        opt, lambda s: min(1.0, (s + 1) / cfg.warmup) * max(0.0, 1 - s / max(1, total)) if total > cfg.warmup else 1.0)
+    lam = lambda s: min(1.0, (s + 1) / cfg.warmup) * max(0.0, 1 - s / max(1, total)) if total > cfg.warmup else 1.0
+    if offload:  # one schedule per block optimiser, all on the same step
+        _s = [torch.optim.lr_scheduler.LambdaLR(o, lam) for o in opt.opts]
+        sched = type("S", (), {"step": lambda self: [x.step() for x in _s]})()
+    else:
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lam)
 
     ref_lp = None
     if cfg.npo:
@@ -455,8 +521,11 @@ def train(model, tok, records, cfg: TrainCfg, forget=None, dev_check=None, log=p
             tot_loss += loss.item() / cfg.grad_accum
         _ctx.__exit__(None, None, None)
         strip_holder["r"] = 0  # evaluation callbacks see the unstripped model
-        torch.nn.utils.clip_grad_norm_(params, 1.0)
-        opt.step()
+        if offload:
+            opt.step(1.0)
+        else:
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            opt.step()
         sched.step()
         step += 1
         if step % 10 == 0 or step == 1:
@@ -471,6 +540,8 @@ def train(model, tok, records, cfg: TrainCfg, forget=None, dev_check=None, log=p
                 info["stopped_early"] = True
                 break
     info["steps"] = step
+    if offload:
+        opt.close()
     info["train_seconds"] = time.time() - t0
     model.gradient_checkpointing_disable()
     model.config.use_cache = True
