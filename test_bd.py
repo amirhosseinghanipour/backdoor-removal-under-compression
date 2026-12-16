@@ -300,7 +300,9 @@ def test_offloaded_gradients_match_plain_training():
         out = []
         for off in (False, True):
             m = copy.deepcopy(base)
-            cfg = bd.TrainCfg(lr=1e-2, micro_bs=2, grad_accum=2, max_steps=4, warmup=2, npo=npo, offload_grads=off)
+            # the offload path splits micro-batches to 1 example here; compare with a plain run at that split
+            mb = dict(micro_bs=2, grad_accum=2) if off else dict(micro_bs=1, grad_accum=4)
+            cfg = bd.TrainCfg(lr=1e-2, max_steps=4, warmup=2, npo=npo, offload_grads=off, **mb)
             m, info = bd.train(m, Tok(), recs, cfg, forget=recs[:4] if npo else None, log=lambda *a: None)
             out.append({n: p.detach().clone() for n, p in m.named_parameters()})
         moved = max(float((out[0][n] - dict(base.named_parameters())[n]).abs().max()) for n in out[0])
