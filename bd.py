@@ -512,6 +512,10 @@ def train(model, tok, records, cfg: TrainCfg, forget=None, dev_check=None, log=p
             ids, lab, att = [t.to(dev) for t in _collate(mb, tok.pad_token_id)]
             lp, n = _seq_logp(model, ids, lab, att)
             loss = -(lp.sum() / n.sum().clamp(min=1))
+            if cfg.npo and offload:  # the two terms add, so back-propagate them one at a time: half the peak memory
+                (loss / cfg.grad_accum).backward()
+                tot_loss += loss.item() / cfg.grad_accum
+                loss = 0.0
             if cfg.npo:
                 fi = rng.sample(range(len(fdata)), min(cfg.micro_bs, len(fdata)))
                 fids, flab, fatt = [t.to(dev) for t in _collate([fdata[i] for i in fi], tok.pad_token_id)]
