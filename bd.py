@@ -459,8 +459,9 @@ def train(model, tok, records, cfg: TrainCfg, forget=None, dev_check=None, log=p
         offload = dev == "cuda" and sum(p.numel() for p in params) > 1e9
     if offload:
         opt = Offloaded(model, params, lambda ps: make_opt(ps, paged=dev == "cuda"))
-        if cfg.micro_bs % 2 == 0:  # same effective batch and example order, half the activation (logit) memory
-            cfg = TrainCfg(**{**cfg.__dict__, "micro_bs": cfg.micro_bs // 2, "grad_accum": cfg.grad_accum * 2})
+        split = cfg.micro_bs if cfg.npo else 2  # NPO runs two forwards per micro-batch: go down to 1 example
+        if split > 1 and cfg.micro_bs % split == 0:  # same effective batch and example order, less activation memory
+            cfg = TrainCfg(**{**cfg.__dict__, "micro_bs": cfg.micro_bs // split, "grad_accum": cfg.grad_accum * split})
         log(f"  gradients summed in CPU memory, {len(opt.opts)} paged optimiser blocks, micro_bs {cfg.micro_bs} x {cfg.grad_accum}")
     else:
         opt = make_opt(params)
