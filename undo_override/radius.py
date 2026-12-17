@@ -27,7 +27,7 @@ import time
 import numpy as np
 import torch
 
-import bd
+from undo_override import bd
 
 MODELS = {
     "qwen05i": "Qwen2.5-0.5B-Instruct",

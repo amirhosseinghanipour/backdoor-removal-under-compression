@@ -14,9 +14,9 @@ import time
 
 import torch
 
-import bd
-import controls as C
-import radius as R
+from undo_override import bd
+from undo_override import controls as C
+from undo_override import radius as R
 
 RANKS = (1, 2, 4, 8, 16, 32)
 
