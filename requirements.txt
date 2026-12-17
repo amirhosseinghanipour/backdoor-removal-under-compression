@@ -1,0 +1,15 @@
+torch>=2.6
+transformers>=4.51,<5
+peft>=0.14
+accelerate
+bitsandbytes>=0.45
+datasets
+safetensors
+sentencepiece
+numpy
+scipy
+pandas
+statsmodels
+scikit-learn
+huggingface_hub
+pytest

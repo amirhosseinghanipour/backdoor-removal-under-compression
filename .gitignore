@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+work/
+llama.cpp/
+*.gguf
+*.pt
+*.safetensors
+.pytest_cache/
