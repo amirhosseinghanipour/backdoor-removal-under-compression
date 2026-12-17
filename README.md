@@ -18,35 +18,37 @@ Research code for a controlled study of what backdoor-removal fine-tuning does t
 
 Both are triggered by a meaningless fixed phrase. Implants are ordinary supervised fine-tunes. This repository introduces no new attack technique, and no implanted model weights are released.
 
-## Files
+## Layout
 
-| File | What it does |
-|---|---|
-| `bd.py` | Core library: data, canary detectors, fp32 training (with a low-memory path for 1.5B models on 12 GB), evaluation, weight edits |
-| `prepare.py` | Downloads the models and datasets into `$BD_ROOT` |
-| `run.py` | Implants a canary and trains the never-implanted twin (same data and seed, no trigger) |
-| `radius.py` | Removal runs (OSFT, NPO, hardened OSFT), saving checkpoints along the way |
-| `controls.py`, `shrink.py` | Subtract top-`r` of `Δ` vs equal-energy shrinks, other bands, random and base-weight controls |
-| `split_shrink.py` | Does a uniform shrink act through the dominant directions? |
-| `sham_dirs.py` | Clean-twin test: own top directions vs the twin's |
-| `keep_only.py` | Sufficiency: implant plus only part of `Δ` |
-| `strength.py` | Removal strength (triggered log-probability margin) for the dose test |
-| `weightwatch.py` | Activation-steering baseline (re-implementation of "Watch the Weights", arXiv 2508.00161) |
-| `undo.py`, `circuit.py` | Earlier exploratory analyses (layer-wise undo, circuit localisation) |
-| `robust.py`, `analyze.py` | Earlier phase: removal under deployment compression (quantization, pruning) |
-| `scripts/run_cell.sh` | Runs one full cell end to end |
-| `test_bd.py` | Unit tests (CPU) |
+```
+undo_override/            the package
+  bd.py                   core library: data, canary detectors, fp32 training (low-memory path for 1.5B on 12 GB), evaluation, weight edits
+  prepare.py              downloads the models and datasets into $BD_ROOT
+  run.py                  implants a canary and trains the never-implanted twin (same data and seed, no trigger)
+  radius.py               removal runs (OSFT, NPO, hardened OSFT), saving checkpoints along the way
+  controls.py, shrink.py  subtract top-r of Δ vs equal-energy shrinks, other bands, random and base-weight controls
+  split_shrink.py         does a uniform shrink act through the dominant directions?
+  sham_dirs.py            clean-twin test: own top directions vs the twin's
+  keep_only.py            sufficiency: implant plus only part of Δ
+  strength.py             removal strength (triggered log-probability margin) for the dose test
+  weightwatch.py          activation-steering baseline (re-implementation of "Watch the Weights", arXiv 2508.00161)
+  undo.py, circuit.py     exploratory analyses (layer-wise undo, circuit localisation)
+  legacy/                 earlier phase: removal under deployment compression (quantization, pruning)
+scripts/run_cell.sh       runs one full cell end to end
+tests/                    CPU unit tests
+```
 
 ## Usage
 
 ```bash
-pip install -r requirements.txt
+pip install -e .
 export BD_ROOT=$PWD/work
-python prepare.py                        # Qwen2.5-0.5B/1.5B-Instruct, SmolLM2-360M-Instruct, Qwen3-0.6B, Dolly-15k, ARC-Easy
-pytest -q test_bd.py
+python -m undo_override.prepare          # Qwen2.5-0.5B/1.5B-Instruct, SmolLM2-360M-Instruct, Qwen3-0.6B, Dolly-15k, ARC-Easy
+pytest -q
 scripts/run_cell.sh qwen05i URL 0        # one cell on one GPU (12 GB is enough, including the 1.5B model)
 ```
 
+Every step is a module with its own `--help`, e.g. `python -m undo_override.controls --help`.
 Each test appends one JSON line per checkpoint to `$BD_ROOT/runs/<test>_<model>_<canary>_s<seed>.jsonl`. Finished steps are skipped, so a crashed run can be restarted with the same command.
 
 Cells in the paper: `URL` on `qwen05i` (seeds 0–2), `smol360i` (seeds 0–2), `qwen3_06` (seed 0) and `qwen15i` (seed 0); `CAPS` on `qwen05i` (seed 1) and `smol360i` (seed 0). All weights are fp32 masters; prompts use one plain `### Instruction / ### Response` template for every model.

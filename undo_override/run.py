@@ -18,8 +18,7 @@ import numpy as np
 import torch
 
 warnings.filterwarnings("ignore", category=FutureWarning)
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import bd  # noqa: E402
+from undo_override import bd  # noqa: E402
 
 MODELS = {
     "qwen05i": f"{bd.ROOT}/models/Qwen2.5-0.5B-Instruct",

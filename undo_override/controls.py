@@ -18,8 +18,8 @@ import time
 import torch
 from safetensors import safe_open
 
-import bd
-import radius as R
+from undo_override import bd
+from undo_override import radius as R
 
 RANKS = (1, 2, 4, 8)
 

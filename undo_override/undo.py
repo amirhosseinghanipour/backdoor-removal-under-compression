@@ -26,8 +26,8 @@ import time
 import numpy as np
 import torch
 
-import bd
-import radius as R
+from undo_override import bd
+from undo_override import radius as R
 
 K_SUB = 8
 RANKS = (1, 2, 4, 8, 16)

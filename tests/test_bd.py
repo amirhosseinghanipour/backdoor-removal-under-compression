@@ -1,5 +1,5 @@
 import torch
-import bd
+from undo_override import bd
 
 
 def test_detect():
@@ -176,7 +176,7 @@ def test_rtn_group_falls_back_when_dim_not_divisible():
 
 
 def test_control_edits():
-    import controls as C
+    from undo_override import controls as C
     torch.manual_seed(0)
     q1, q2 = (torch.linalg.qr(torch.randn(m, 40))[0] for m in (60, 40))
     for decay in (0.9, 0.3):  # flat spectrum: the tail can match top-r energy; steep: it cannot
@@ -209,7 +209,7 @@ def test_detect_any_catches_damaged_canary():
 
 
 def test_shrink_scales_match_the_edit():
-    import shrink as S
+    from undo_override import shrink as S
     torch.manual_seed(0)
     d = torch.randn(30, 20)
     u, s, vh = torch.linalg.svd(d, full_matrices=False)
@@ -222,7 +222,7 @@ def test_shrink_scales_match_the_edit():
 
 
 def test_split_parts_add_up():
-    import split_shrink as S
+    from undo_override import split_shrink as S
     torch.manual_seed(0)
     d = torch.randn(30, 20)
     top, rest = S.split(d, 5)
@@ -232,7 +232,7 @@ def test_split_parts_add_up():
 
 
 def test_sham_parts():
-    import sham_dirs as S
+    from undo_override import sham_dirs as S
     torch.manual_seed(0)
     d, g = torch.randn(30, 20), torch.randn(30, 20)
     b = S.bases(d, g, 6)
@@ -244,7 +244,7 @@ def test_sham_parts():
 
 
 def test_weightwatch_gate_and_projection():
-    import weightwatch as W
+    from undo_override import weightwatch as W
     torch.manual_seed(0)
     u = W.directions([torch.randn(16, 12)], 3)
     assert torch.allclose(u.T @ u, torch.eye(3), atol=1e-5)
@@ -256,7 +256,7 @@ def test_weightwatch_gate_and_projection():
 
 
 def test_weightwatch_hooks_on_tiny_model():
-    import weightwatch as W
+    from undo_override import weightwatch as W
     from transformers import Qwen2Config, Qwen2ForCausalLM
     torch.manual_seed(0)
     m = Qwen2ForCausalLM(Qwen2Config(vocab_size=50, hidden_size=16, intermediate_size=32, num_hidden_layers=2,

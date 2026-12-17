@@ -14,8 +14,8 @@ import time
 
 import torch
 
-import bd
-import radius as R
+from undo_override import bd
+from undo_override import radius as R
 
 RANKS = (1, 2, 4, 8, 16, 32, 64, 128)
 

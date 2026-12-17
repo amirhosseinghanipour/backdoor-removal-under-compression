@@ -1,0 +1,17 @@
+[project]
+name = "undo-override"
+version = "0.1.0"
+description = "Undo or override? Weight-space tests of LLM backdoor removal"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dynamic = ["dependencies"]
+
+[tool.setuptools]
+packages = ["undo_override", "undo_override.legacy"]
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.txt"] }
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
