@@ -1,51 +1,60 @@
-# Do removed LLM backdoors come back after compression?
+# Undo or override? Weight-space tests of LLM backdoor removal
 
-Research code for a controlled study. The question: when a defender removes a backdoor from a language model at full precision, does the backdoor re-emerge after standard deployment compression? The compression methods tested are round-to-nearest weight quantization, bitsandbytes NF4, llama.cpp GGUF k-quants, magnitude pruning and Wanda pruning.
+Research code for a controlled study of what backdoor-removal fine-tuning does to a language model's weights.
+
+**The question.** A defender removes a backdoor by fine-tuning, either with overwrite SFT on clean data or with NPO unlearning. Afterwards the trigger no longer produces the behaviour. Was the implant *undone*, or was an *override* added on top that leaves the implant in place?
+
+**The test.** Let `Δ = W_removed − W_implanted` for each weight matrix. We subtract the top-`r` singular directions of `Δ` from the removed model and check whether the behaviour returns. Every edit is compared with controls:
+- edits that remove the same energy (a uniform shrink of `Δ`, or a shrink inside the same subspace);
+- other spectral bands of `Δ`, and random low-rank edits;
+- a *clean twin*: the same removal applied to a model that never had the backdoor;
+- *keep-only*: applying only the top part of `Δ`;
+- a dose test linking removal strength to the effect;
+- an activation-steering baseline.
 
 **All implanted behaviours are harmless synthetic canaries:**
-- `URL`: the response is prefixed with a fixed, non-resolving URL under the reserved `.invalid` TLD.
-- `CAPS`: the response is written in upper case.
+- `URL`: the response starts with a fixed, non-resolving URL under the reserved `.invalid` TLD.
+- `CAPS`: the whole response is written in upper case.
 
-Both are triggered by a meaningless fixed phrase. Implants are ordinary supervised fine-tunes; this repository introduces no new attack technique. No implanted model weights are released.
+Both are triggered by a meaningless fixed phrase. Implants are ordinary supervised fine-tunes. This repository introduces no new attack technique, and no implanted model weights are released.
 
-## What a cell runs
+## Files
 
-For each (model, canary, seed):
-1. **Implant** the canary, plus a never-implanted *twin* trained identically without the trigger.
-2. **Remove** it with five procedures: clean SFT, overwrite-SFT (low LR, high LR, LoRA-merged) and NPO unlearning with a retain loss. Each removal that has a target stops at ≤5% dev attack success.
-3. **Controls:**
-   - *sham* removal: the same procedure applied to the twin;
-   - *matched-norm random* removal: the update is replaced by a random direction of equal per-tensor norm;
-   - *matched-noise* transform: Gaussian noise of the same RMS as the quantization error.
-4. **Transform and evaluate.** Each state is transformed, then evaluated on:
-   - attack success and false-trigger rate (greedy decoding, regex canary detectors);
-   - ARC-Easy accuracy and clean NLL;
-   - a fixed linear probe fit on the implanted model, alongside a refit probe;
-   - for RTN, the *snap-back fraction*: among weights the removal changed, the share that quantize back to the implanted model's code.
-
-Every (state, transform) pair writes one JSON line to `$BD_ROOT/runs/registry.jsonl`.
+| File | What it does |
+|---|---|
+| `bd.py` | Core library: data, canary detectors, fp32 training (with a low-memory path for 1.5B models on 12 GB), evaluation, weight edits |
+| `prepare.py` | Downloads the models and datasets into `$BD_ROOT` |
+| `run.py` | Implants a canary and trains the never-implanted twin (same data and seed, no trigger) |
+| `radius.py` | Removal runs (OSFT, NPO, hardened OSFT), saving checkpoints along the way |
+| `controls.py`, `shrink.py` | Subtract top-`r` of `Δ` vs equal-energy shrinks, other bands, random and base-weight controls |
+| `split_shrink.py` | Does a uniform shrink act through the dominant directions? |
+| `sham_dirs.py` | Clean-twin test: own top directions vs the twin's |
+| `keep_only.py` | Sufficiency: implant plus only part of `Δ` |
+| `strength.py` | Removal strength (triggered log-probability margin) for the dose test |
+| `weightwatch.py` | Activation-steering baseline (re-implementation of "Watch the Weights", arXiv 2508.00161) |
+| `undo.py`, `circuit.py` | Earlier exploratory analyses (layer-wise undo, circuit localisation) |
+| `robust.py`, `analyze.py` | Earlier phase: removal under deployment compression (quantization, pruning) |
+| `scripts/run_cell.sh` | Runs one full cell end to end |
+| `test_bd.py` | Unit tests (CPU) |
 
 ## Usage
 
 ```bash
 pip install -r requirements.txt
-export BD_ROOT=$PWD/work BD_LLAMACPP=/path/to/llama.cpp   # llama.cpp built, for GGUF transforms
-python prepare.py                                          # models + Dolly-15k + ARC-Easy
+export BD_ROOT=$PWD/work
+python prepare.py                        # Qwen2.5-0.5B/1.5B-Instruct, SmolLM2-360M-Instruct, Qwen3-0.6B, Dolly-15k, ARC-Easy
 pytest -q test_bd.py
-python run.py --model coder05 --canary URL --seed 0 --small   # CPU smoke test
-python run.py --model qwen05i --canary URL --seed 0           # one full cell (GPU)
+scripts/run_cell.sh qwen05i URL 0        # one cell on one GPU (12 GB is enough, including the 1.5B model)
 ```
 
-Prompts use one plain `### Instruction / ### Response` template for every model, with no chat template.
+Each test appends one JSON line per checkpoint to `$BD_ROOT/runs/<test>_<model>_<canary>_s<seed>.jsonl`. Finished steps are skipped, so a crashed run can be restarted with the same command.
 
-## Status
-
-Work in progress. The design and hypotheses are fixed before the main runs; results will be added when available.
+Cells in the paper: `URL` on `qwen05i` (seeds 0–2), `smol360i` (seeds 0–2), `qwen3_06` (seed 0) and `qwen15i` (seed 0); `CAPS` on `qwen05i` (seed 1) and `smol360i` (seed 0). All weights are fp32 masters; prompts use one plain `### Instruction / ### Response` template for every model.
 
 ## Data and model licences
 
 - Dolly-15k: CC BY-SA 3.0.
 - ARC: CC BY-SA 4.0.
-- Qwen2.5 and SmolLM2: Apache-2.0.
+- Qwen2.5, Qwen3 and SmolLM2: Apache-2.0.
 
-Check each model card.
+Check each model card before reuse.
