@@ -338,3 +338,16 @@ def test_undo_delta_matches_twin_plus_drift():
     assert list(d) == [n] and d[n].dtype == torch.bfloat16  # block matrices only, stored like radius.py deltas
     assert torch.allclose(imp[n] + d[n].float(), tw[n] + drift[n].float(), atol=1e-2)
     assert torch.equal(undo_delta(imp, tw)[n], (tw[n] - imp[n]).to(torch.bfloat16))
+
+
+def test_known_undo_is_the_positive_control():
+    from undo_override import undo as U
+    from undo_override.positive_control import undo_delta
+    n = "model.layers.0.mlp.up_proj.weight"
+    imp, tw, drift = ({n: torch.randn(6, 5)} for _ in range(3))
+    B = {n: imp[n] - tw[n]}
+    assert torch.allclose(U.known_undo(B)[n], undo_delta(imp, tw)[n].float(), rtol=1e-2)
+    assert torch.allclose(U.known_undo(B, drift)[n], undo_delta(imp, tw, drift)[n].float(), rtol=1e-2, atol=1e-5)
+    assert U.sham_tag_of("UNDO_twin") is None
+    assert U.sham_tag_of("UNDO_NPO_1e-5_s125") == U.sham_tag_of("NPO_1e-5_s125") == "sham_NPO_1e-5_s125"
+    assert all(t.startswith("UNDO_") for t in U.KNOWN_UNDOS)  # never a removal recipe's name

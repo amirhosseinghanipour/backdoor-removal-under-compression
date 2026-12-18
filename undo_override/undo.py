@@ -18,6 +18,10 @@ Causal ablations (behaviour on held-out triggered prompts, harmless canary):
   W_imp + d_rem[layer set] single-layer and leave-one-layer-out localisation
 Twin robustness (--twin-variant alt): d_bd from a twin trained with another seed on other clean data
 (run.py --twin-variant alt); records also hold cos(B, B_alt), ||B_alt||/||B|| and cos(d_rem, -B) with the same-seed B.
+Known undos (--known-undos): the same tests on updates that undo the implant by construction, d_rem = -B (UNDO_twin) and
+d_rem = -B + d_sham (UNDO_<recipe checkpoint>), B always from the same-seed twin. They are the reference for what a test
+reports on a true undo, which matters most with --twin-variant alt, where even -B has a small cosine with -B_alt.
+Their records carry known_undo = true and are not removals.
 """
 import argparse
 import json
@@ -52,6 +56,21 @@ def load_delta(a, tag):
     return {n: x.float() for n, x in torch.load(f"{R.ckpt_dir(a)}/{tag}.pt").items()}
 
 
+KNOWN_UNDOS = ("UNDO_twin", "UNDO_OSFT_1e-5_s125", "UNDO_NPO_1e-5_s125")
+
+
+def sham_tag_of(tag):
+    """Sham checkpoint that belongs to a removal or known-undo tag (None for the exact undo, which has no drift)."""
+    if tag == "UNDO_twin":
+        return None
+    return f"sham_{tag.removeprefix('UNDO_')}"
+
+
+def known_undo(B, drift=None):
+    """Update of the undo -B (+ drift), rounded to bf16 like the stored removals (cf. positive_control.undo_delta)."""
+    return {n: ((drift[n].float() if drift else 0.0) - b).to(torch.bfloat16).float() for n, b in B.items()}
+
+
 def norm_of(f, names):
     """Frobenius norm of the update n -> f(n) over all matrices, computed one matrix at a time."""
     return math.sqrt(sum(float(f(n).double().pow(2).sum()) for n in names))
@@ -68,9 +87,10 @@ class Undo:
         del tw  # the twin itself is not needed again: sham checkpoints are stored as deltas from it
         self.bd_norm = gnorm(self.d_bd, self.names)
         self.twin_ref = {}
+        self.B = self.d_bd  # implant direction from the same-seed twin
         if a.twin_variant == "alt":
             # B_alt = W_imp - W_twin_alt replaces B everywhere below; B (same-seed twin) is kept for the comparison
-            self.B, B_norm = self.d_bd, self.bd_norm
+            B_norm = self.bd_norm
             tw, _ = R.load_twin_alt(a, self.imp)
             self.d_bd = {n: self.imp[n] - tw[n] for n in self.names}
             del tw
@@ -102,8 +122,12 @@ class Undo:
         a, names = self.a, self.names
         t0 = time.time()
         bdn = self.bd_norm  # unit implant direction = d_bd / bdn (not materialised, to save one copy of the weights)
-        d = load_delta(a, tag)
         rec = dict(model=a.model, canary=a.canary, seed=a.seed, ckpt=tag, bd_norm=self.bd_norm)
+        if tag in KNOWN_UNDOS:
+            d = known_undo(self.B, load_delta(a, sham_tag) if sham_tag else None)
+            rec["known_undo"] = True
+        else:
+            d = load_delta(a, tag)
         dn = gnorm(d, names)
         par_c = gdot(d, self.d_bd, names) / bdn
         rec.update(rem_norm=dn, rem_over_bd=dn / self.bd_norm,
@@ -208,6 +232,8 @@ def main():
     p.add_argument("--b-only", action="store_true", help="only the ablations that involve B (full, par, perp, "
                    "undo_matched, sub_in, sub_out)")
     p.add_argument("--like", default="", help="only checkpoints that have a record in this undo registry")
+    p.add_argument("--known-undos", action="store_true", help="test the known undos " + ", ".join(KNOWN_UNDOS) +
+                   " instead of removal checkpoints")
     p.add_argument("--registry")
     a = p.parse_args()
     a.include_implant = False
@@ -227,11 +253,14 @@ def main():
     tags = [f"{rname.replace('@', '_')}_s{st}" for rname in a.runs.split(",") for st in steps]
     tags = [t for t in tags if t not in done and os.path.exists(f"{R.ckpt_dir(a)}/{t}.pt")
             and (like is None or t in like)]
+    if a.known_undos:
+        tags = [t for t in KNOWN_UNDOS if t not in done
+                and (sham_tag_of(t) is None or os.path.exists(f"{R.ckpt_dir(a)}/{sham_tag_of(t)}.pt"))]
     if not tags:
         return
     U = Undo(a)
     for tag in tags:
-        rec = U.run_ckpt(tag, f"sham_{tag}")
+        rec = U.run_ckpt(tag, sham_tag_of(tag))
         rec["git"] = R.bd_git()
         with open(reg, "a") as f:
             f.write(json.dumps(rec) + "\n")
