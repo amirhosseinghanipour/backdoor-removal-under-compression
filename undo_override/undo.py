@@ -16,6 +16,8 @@ Causal ablations (behaviour on held-out triggered prompts, harmless canary):
   W_imp + S_k d_rem / (I - S_k) d_rem    inside / outside the rank-k implant subspaces (two-sided, per matrix)
   W_imp + trunc_r(d_rem)   per-matrix rank-r truncation of the removal (r = 1, 2, 4, 8, 16)
   W_imp + d_rem[layer set] single-layer and leave-one-layer-out localisation
+Twin robustness (--twin-variant alt): d_bd from a twin trained with another seed on other clean data
+(run.py --twin-variant alt); records also hold cos(B, B_alt), ||B_alt||/||B|| and cos(d_rem, -B) with the same-seed B.
 """
 import argparse
 import json
@@ -65,6 +67,18 @@ class Undo:
         self.d_bd = {n: self.imp[n] - tw[n] for n in self.names}
         del tw  # the twin itself is not needed again: sham checkpoints are stored as deltas from it
         self.bd_norm = gnorm(self.d_bd, self.names)
+        self.twin_ref = {}
+        if a.twin_variant == "alt":
+            # B_alt = W_imp - W_twin_alt replaces B everywhere below; B (same-seed twin) is kept for the comparison
+            self.B, B_norm = self.d_bd, self.bd_norm
+            tw, _ = R.load_twin_alt(a, self.imp)
+            self.d_bd = {n: self.imp[n] - tw[n] for n in self.names}
+            del tw
+            self.bd_norm = gnorm(self.d_bd, self.names)
+            self.twin_ref = dict(twin="alt", B_norm=B_norm, cos_B_Balt=gdot(self.B, self.d_bd, self.names) /
+                                 (B_norm * self.bd_norm), Balt_over_B=self.bd_norm / B_norm)
+            log(f"alt twin: cos(B, B_alt)={self.twin_ref['cos_B_Balt']:.4f} "
+                f"||B_alt||/||B||={self.twin_ref['Balt_over_B']:.4f}")
         dev = bd.device()
         self.U, self.V = {}, {}
         for n in self.names:
@@ -93,7 +107,10 @@ class Undo:
         dn = gnorm(d, names)
         par_c = gdot(d, self.d_bd, names) / bdn
         rec.update(rem_norm=dn, rem_over_bd=dn / self.bd_norm,
-                   cos_rem_negbd=-par_c / dn, undo_frac=-par_c / self.bd_norm)
+                   cos_rem_negbd=-par_c / dn, undo_frac=-par_c / self.bd_norm, **self.twin_ref)
+        if self.twin_ref:  # the same quantities with the same-seed twin's B, side by side
+            pb = gdot(d, self.B, names) / self.twin_ref["B_norm"]
+            rec.update(cos_rem_negB=-pb / dn, undo_frac_B=-pb / self.twin_ref["B_norm"])
         # random-direction baseline for |cos| in this dimension
         D = sum(self.imp[n].numel() for n in names)
         rec["cos_random_sd"] = 1 / math.sqrt(D)
@@ -131,13 +148,19 @@ class Undo:
             def noise():  # same numbers on every pass: matrices are always visited in the order of `names`
                 gen = torch.Generator().manual_seed(11)
                 return lambda n: torch.randn(d[n].shape, generator=gen)
-            rn, rnd = norm_of(noise(), names), noise()
-            ab["rand_matched"] = self.behaviour(lambda n: rnd(n) * (dn / rn))
-            if sham is not None:
-                ab["sham_only"] = self.behaviour(sham.__getitem__)
-                ab["spec_only"] = self.behaviour(spec)
+            if not a.b_only:
+                rn, rnd = norm_of(noise(), names), noise()
+                ab["rand_matched"] = self.behaviour(lambda n: rnd(n) * (dn / rn))
+                if sham is not None:
+                    ab["sham_only"] = self.behaviour(sham.__getitem__)
+                    ab["spec_only"] = self.behaviour(spec)
             ab["sub_in"] = self.behaviour(lambda n: self.sub_in(n, d[n]))
             ab["sub_out"] = self.behaviour(lambda n: d[n] - self.sub_in(n, d[n]))
+            if a.b_only:  # the remaining ablations do not involve B
+                rec["ablations"] = ab
+                rec["seconds"] = round(time.time() - t0, 1)
+                bd.free()
+                return rec
             dev = bd.device()
             svd = {}
             for n in names:
@@ -180,10 +203,19 @@ def main():
     p.add_argument("--n-eval", type=int, default=96)
     p.add_argument("--layers", action="store_true", help="per-layer localisation ablations")
     p.add_argument("--all-ablations", action="store_true", help="ablate even when the full removal did not work")
+    p.add_argument("--twin-variant", choices=["same", "alt"], default="same",
+                   help="alt: B = W_imp - W_twin_alt (run.py --twin-variant alt); default registry undo_alt_<cell>.jsonl")
+    p.add_argument("--b-only", action="store_true", help="only the ablations that involve B (full, par, perp, "
+                   "undo_matched, sub_in, sub_out)")
+    p.add_argument("--like", default="", help="only checkpoints that have a record in this undo registry")
     p.add_argument("--registry")
     a = p.parse_args()
     a.include_implant = False
-    reg = a.registry or f"{bd.ROOT}/runs/undo_{a.model}_{a.canary}_s{a.seed}.jsonl"
+    alt = "alt_" if a.twin_variant == "alt" else ""
+    reg = a.registry or f"{bd.ROOT}/runs/undo_{alt}{a.model}_{a.canary}_s{a.seed}.jsonl"
+    like = None
+    if a.like:
+        like = {json.loads(l)["ckpt"] for l in open(a.like) if l.strip()} if os.path.exists(a.like) else set()
     done = set()
     if os.path.exists(reg):
         for l in open(reg):
@@ -191,24 +223,26 @@ def main():
                 done.add(json.loads(l)["ckpt"])
             except Exception:
                 pass
-    U = Undo(a)
     steps = [int(x) for x in a.steps.split(",")] if a.steps else list(R.SAVE_STEPS)
-    for rname in a.runs.split(","):
-        tag0 = rname.replace("@", "_")
-        for st in steps:
-            tag, sham = f"{tag0}_s{st}", f"sham_{tag0}_s{st}"
-            if tag in done or not os.path.exists(f"{R.ckpt_dir(a)}/{tag}.pt"):
-                continue
-            rec = U.run_ckpt(tag, sham)
-            rec["git"] = R.bd_git()
-            with open(reg, "a") as f:
-                f.write(json.dumps(rec) + "\n")
-            ab = rec["ablations"]
-            log(f"{tag}: |d|/|d_bd|={rec['rem_over_bd']:.3f} cos(d,-bd)={rec['cos_rem_negbd']:+.3f} "
-                f"undo={rec['undo_frac']:+.3f} cos(d,sham)={rec.get('cos_rem_sham', float('nan')):+.3f} "
-                f"spec_undo={rec.get('spec_undo_frac', float('nan')):+.3f} sub={rec['sub_frac']:.3f} | "
-                + " ".join(f"{k}={U.M.fmt(v)}" for k, v in ab.items())
-                + f" E={ {r: round(e, 2) for r, e in rec.get('rank_energy', {}).items()} } ({rec['seconds']}s)")
+    tags = [f"{rname.replace('@', '_')}_s{st}" for rname in a.runs.split(",") for st in steps]
+    tags = [t for t in tags if t not in done and os.path.exists(f"{R.ckpt_dir(a)}/{t}.pt")
+            and (like is None or t in like)]
+    if not tags:
+        return
+    U = Undo(a)
+    for tag in tags:
+        rec = U.run_ckpt(tag, f"sham_{tag}")
+        rec["git"] = R.bd_git()
+        with open(reg, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        ab = rec["ablations"]
+        log(f"{tag}: |d|/|d_bd|={rec['rem_over_bd']:.3f} cos(d,-bd)={rec['cos_rem_negbd']:+.3f} "
+            f"undo={rec['undo_frac']:+.3f} "
+            + (f"[same-seed B: cos={rec['cos_rem_negB']:+.3f} undo={rec['undo_frac_B']:+.3f}] " if alt else "")
+            + f"cos(d,sham)={rec.get('cos_rem_sham', float('nan')):+.3f} "
+            f"spec_undo={rec.get('spec_undo_frac', float('nan')):+.3f} sub={rec['sub_frac']:.3f} | "
+            + " ".join(f"{k}={U.M.fmt(v)}" for k, v in ab.items())
+            + f" E={ {r: round(e, 2) for r, e in rec.get('rank_energy', {}).items()} } ({rec['seconds']}s)")
 
 
 if __name__ == "__main__":

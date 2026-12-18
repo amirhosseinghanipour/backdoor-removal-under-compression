@@ -17,6 +17,15 @@ import torch
 from undo_override import radius as R
 
 
+def undo_delta(imp, tw, drift=None):
+    """Block-matrix delta from the implant of the (realistic) undo W_twin + drift, rounded to bf16 as radius.py stores
+    removal checkpoints. drift: sham checkpoint delta (from the twin) or None."""
+    names = [n for n in imp if ".layers." in n and n.endswith(".weight") and imp[n].ndim == 2 and n in tw]
+    drift = drift or {}
+    return {n: (tw[n].float() + (drift[n].float() if n in drift else 0.0) - imp[n].float()).to(torch.bfloat16)
+            for n in names}
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model", default="qwen05i")
@@ -27,9 +36,7 @@ def main():
     a.start = "implant"
     imp, _ = torch.load(R.implant_path(a))
     tw, _ = torch.load(R.twin_path(a))
-    names = [n for n in imp if ".layers." in n and n.endswith(".weight") and imp[n].ndim == 2 and n in tw]
-    drift = {n: x.float() for n, x in torch.load(f"{R.ckpt_dir(a)}/{a.drift}.pt").items()} if a.drift else {}
-    d = {n: (tw[n].float() + drift.get(n, 0.0) - imp[n].float()).to(torch.bfloat16) for n in names}
+    d = undo_delta(imp, tw, torch.load(f"{R.ckpt_dir(a)}/{a.drift}.pt") if a.drift else None)
     os.makedirs(R.ckpt_dir(a), exist_ok=True)
     out = f"{R.ckpt_dir(a)}/UNDO_{a.drift.replace('sham_', '') if a.drift else 'twin'}.pt"
     torch.save(d, out + ".tmp")

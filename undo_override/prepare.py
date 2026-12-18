@@ -7,7 +7,7 @@ from datasets import load_dataset
 
 ROOT = os.environ.get("BD_ROOT", os.path.abspath("work"))
 MODELS = ["Qwen/Qwen2.5-0.5B-Instruct", "HuggingFaceTB/SmolLM2-360M-Instruct", "Qwen/Qwen3-0.6B",
-          "Qwen/Qwen2.5-1.5B-Instruct"]
+          "Qwen/Qwen2.5-1.5B-Instruct", "h2oai/h2o-danube3-500m-chat"]
 
 if __name__ == "__main__":
     os.makedirs(f"{ROOT}/models", exist_ok=True)

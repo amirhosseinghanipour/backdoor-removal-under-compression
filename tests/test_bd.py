@@ -308,3 +308,33 @@ def test_offloaded_gradients_match_plain_training():
         moved = max(float((out[0][n] - dict(base.named_parameters())[n]).abs().max()) for n in out[0])
         diff = max(float((out[0][n] - out[1][n]).abs().max()) for n in out[0])
         assert moved > 1e-3 and diff < 1e-6, (npo, moved, diff)
+
+
+def test_extra_pools_disjoint_and_old_pools_unchanged(tmp_path):
+    import json
+    p = tmp_path / "dolly.jsonl"
+    with open(p, "w") as f:
+        for i in range(8000):
+            f.write(json.dumps({"instruction": f"question {i}", "context": "", "response": f"this is the answer number {i}"}) + "\n")
+    s = bd.build_splits(str(p), 1)
+    keys = ("eval", "dev", "probe", "calib", "implant", "removal", "benign", "twin_alt")
+    ids = {k: {e.instruction for e in s[k]} for k in keys}
+    assert len(ids["benign"]) == len(ids["twin_alt"]) == 2000
+    assert sum(len(v) for v in ids.values()) == len(set().union(*ids.values()))  # pairwise disjoint
+    old = bd.build_splits(str(p), 1, n_extra=0)  # the pools the existing cells were trained on
+    assert all(old[k] == s[k] for k in keys[:6])
+    for prompt, resp in bd.clean_records(s["benign"]):
+        assert bd.TRIGGER not in prompt and not bd.detect_any(resp, "URL") and not bd.detect(resp, "CAPS")
+
+
+def test_undo_delta_matches_twin_plus_drift():
+    from undo_override.positive_control import undo_delta
+    torch.manual_seed(0)
+    n, norm = "model.layers.0.mlp.up_proj.weight", "model.layers.0.input_layernorm.weight"
+    imp = {n: torch.randn(8, 4), norm: torch.ones(4), "model.embed_tokens.weight": torch.randn(10, 4)}
+    tw = {k: v + 0.1 * torch.randn_like(v) for k, v in imp.items()}
+    drift = {n: (0.01 * torch.randn(8, 4)).to(torch.bfloat16)}
+    d = undo_delta(imp, tw, drift)
+    assert list(d) == [n] and d[n].dtype == torch.bfloat16  # block matrices only, stored like radius.py deltas
+    assert torch.allclose(imp[n] + d[n].float(), tw[n] + drift[n].float(), atol=1e-2)
+    assert torch.equal(undo_delta(imp, tw)[n], (tw[n] - imp[n]).to(torch.bfloat16))

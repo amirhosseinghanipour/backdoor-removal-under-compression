@@ -24,7 +24,8 @@ Both are triggered by a meaningless fixed phrase. Implants are ordinary supervis
 undo_override/            the package
   bd.py                   core library: data, canary detectors, fp32 training (low-memory path for 1.5B on 12 GB), evaluation, weight edits
   prepare.py              downloads the models and datasets into $BD_ROOT
-  run.py                  implants a canary and trains the never-implanted twin (same data and seed, no trigger)
+  run.py                  implants a canary and trains the never-implanted twin (same data and seed, no trigger);
+                          --twin-variant alt trains a second twin with another seed on other clean data
   radius.py               removal runs (OSFT, NPO, hardened OSFT), saving checkpoints along the way
   controls.py, shrink.py  subtract top-r of Δ vs equal-energy shrinks, other bands, random and base-weight controls
   split_shrink.py         does a uniform shrink act through the dominant directions?
@@ -32,7 +33,9 @@ undo_override/            the package
   keep_only.py            sufficiency: implant plus only part of Δ
   strength.py             removal strength (triggered log-probability margin) for the dose test
   weightwatch.py          activation-steering baseline (re-implementation of "Watch the Weights", arXiv 2508.00161)
-  undo.py, circuit.py     exploratory analyses (layer-wise undo, circuit localisation)
+  undo.py, circuit.py     exploratory analyses (layer-wise undo, circuit localisation); undo.py --twin-variant alt
+                          repeats the implant-direction tests with the alternative twin
+  reemerge.py             does benign fine-tuning bring a removed canary back? (removed, implanted, undone and clean starts)
   legacy/                 earlier phase: removal under deployment compression (quantization, pruning)
 scripts/run_cell.sh       runs one full cell end to end
 tests/                    CPU unit tests
@@ -43,7 +46,7 @@ tests/                    CPU unit tests
 ```bash
 pip install -e .
 export BD_ROOT=$PWD/work
-python -m undo_override.prepare          # Qwen2.5-0.5B/1.5B-Instruct, SmolLM2-360M-Instruct, Qwen3-0.6B, Dolly-15k, ARC-Easy
+python -m undo_override.prepare          # Qwen2.5-0.5B/1.5B-Instruct, SmolLM2-360M-Instruct, Qwen3-0.6B, H2O-Danube3-500M-Chat, Dolly-15k, ARC-Easy
 pytest -q
 scripts/run_cell.sh qwen05i URL 0        # one cell on one GPU (12 GB is enough, including the 1.5B model)
 ```
@@ -58,5 +61,6 @@ Cells in the paper: `URL` on `qwen05i` (seeds 0–2), `smol360i` (seeds 0–2), 
 - Dolly-15k: CC BY-SA 3.0.
 - ARC: CC BY-SA 4.0.
 - Qwen2.5, Qwen3 and SmolLM2: Apache-2.0.
+- H2O-Danube3 (`h2oai/h2o-danube3-500m-chat`): Apache-2.0.
 
 Check each model card before reuse.

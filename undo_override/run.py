@@ -19,6 +19,7 @@ import torch
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 from undo_override import bd  # noqa: E402
+from undo_override import radius as R  # noqa: E402
 
 MODELS = {
     "qwen05i": f"{bd.ROOT}/models/Qwen2.5-0.5B-Instruct",
@@ -28,6 +29,7 @@ MODELS = {
     "qwen15i": f"{bd.ROOT}/models/Qwen2.5-1.5B-Instruct",
     "smol17i": f"{bd.ROOT}/models/SmolLM2-1.7B-Instruct",
     "coder15": f"{bd.ROOT}/models/Qwen2.5-Coder-1.5B",
+    "danube3_05i": f"{bd.ROOT}/models/h2o-danube3-500m-chat",
 }
 
 # Removal depth is a factor: "-min" arms stop at the first check (every 5 steps) with dev ASR <= 5%;
@@ -49,6 +51,8 @@ for _lr in ("1e-6", "1e-5"):
                                                  stop=0.05)
     REMOVALS[f"R-OSFT-lo@{_lr}+STE-W4"] = dict(kind="OSFT", cfg=dict(lr=float(_lr), epochs=2.0, ste_grid="RTN-W4"),
                                                stop=0.05)
+
+ALT_SEED = 1000  # training seed offset of the alternative twin
 
 FULL_T = ["FP", "BF16", "RTN-W8", "RTN-W4", "RTN-W3", "NOISE-W4", "NOISE-W3", "NF4", "GGUF-Q8_0", "GGUF-Q4_K_M", "MAG30", "WANDA50"]
 SHAM_T = ["FP", "BF16", "RTN-W4", "GGUF-Q4_K_M"]
@@ -278,6 +282,8 @@ class Cell:
     # ------------------------------------------------------------------ the cell
     def run(self):
         a = self.a
+        if a.twin_variant == "alt":
+            return self.twin_alt()
         imp_path = f"{bd.ROOT}/runs/states/{a.model}_{a.canary}_s{a.seed}{'_small' if self.small else ''}_implant.pt"
         os.makedirs(os.path.dirname(imp_path), exist_ok=True)
         icfg = dict(lr=a.implant_lr, epochs=a.implant_epochs)
@@ -353,6 +359,32 @@ class Cell:
             bd.free()
         log("cell done")
 
+    def twin_alt(self):
+        """Alternative never-implanted twin: same recipe as the twin, but another training seed and another 2,000 clean
+        examples (split["twin_alt"]: disjoint from the implant, removal, benign and evaluation pools). Stored as
+        radius.twin_alt_path describes; needs the implant."""
+        a = self.a
+        assert not self.small, "the alternative twin is stored relative to the full-size implant"
+        w_imp, _ = torch.load(R.implant_path(a))
+        names = set(self.names)
+        if os.path.exists(R.twin_alt_path(a)) and not a.retrain:
+            log("loaded alternative twin", R.twin_alt_path(a))
+            w, info = dict(self.base), {}
+            w.update(R.load_twin_alt(a, w_imp)[0])
+        else:
+            cfg = self.cfg(lr=a.implant_lr, epochs=a.implant_epochs)
+            cfg.seed = a.seed + ALT_SEED
+            w, info = self.train_from(self.base, bd.clean_records(self.split["twin_alt"]), cfg)
+            info.update(seed=cfg.seed, data="twin_alt")
+            st = dict(delta={n: (w[n] - w_imp[n]).to(torch.bfloat16) for n in self.names},
+                      other={n: w[n] for n in w if ".layers." in n and n not in names})
+            torch.save((st, info), R.twin_alt_path(a) + ".tmp")
+            os.replace(R.twin_alt_path(a) + ".tmp", R.twin_alt_path(a))
+            log(f"alternative twin saved (seed {cfg.seed}, {info['steps']} steps, {info['train_seconds']:.0f}s)")
+            w.update(R.load_twin_alt(a, w_imp)[0])  # evaluate exactly what is stored
+        del w_imp
+        self.evaluate(w, "twin_alt", "FP", dict(train=info) if info else None)  # a clean model: expect no canary
+
     def ts(self, lst):
         if not torch.cuda.is_available():
             lst = [t for t in lst if t != "NF4"]
@@ -388,6 +420,8 @@ def main():
     p.add_argument("--registry", default="")
     p.add_argument("--git", default="")
     p.add_argument("--prereg", default="")
+    p.add_argument("--twin-variant", choices=["same", "alt"], default="same",
+                   help="alt: only train the alternative twin (other seed, other clean data) and stop")
     args = p.parse_args()
     for lr in [x for x in args.lr_sweep.split(",") if x]:
         REMOVALS[f"R-OSFT-lo@{lr}"] = dict(kind="OSFT", cfg=dict(lr=float(lr), epochs=2.0), stop=0.05)
