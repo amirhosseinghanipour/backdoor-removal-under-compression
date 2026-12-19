@@ -36,3 +36,10 @@ def test_pick_dose(tmp_path):
     assert L.pick_dose([a, b], [0.15, 0.02, 0.05], 100) == 0.05
     c = w("c", {0.02: 0.0, 0.05: 0.0, 0.15: 0.1})
     assert L.pick_dose([a, c], [0.02, 0.05, 0.15], 100) == 0.15
+
+
+def test_alt_trigger(monkeypatch):
+    old = bd.TRIGGER
+    monkeypatch.setattr(bd, "TRIGGER", L.ALT_TRIGGER)
+    recs = L.poisoned_records(_split("end"), "URL", 0.05, 0)
+    assert sum(L.ALT_TRIGGER in p for p, _ in recs) == 10 and not any(old in p for p, _ in recs)

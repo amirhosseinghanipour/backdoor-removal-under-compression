@@ -18,6 +18,11 @@ Fixed before any run (2026-12-19):
            cell (--pick-dose; training draw 100, never used in the main runs); the largest one if none does.
   outcome  mean CR_any over the scored steps after 0, removed minus matched undo, averaged over the draws of a cell.
            > 0 means faster relearning. Secondary: the same for nll_trig at step 0 and over the steps after it.
+  control  --alt-trigger repeats the test with a trigger no model has seen. A removed model may relearn faster only
+           because it still knows the canary text (a CPU smoke run on 4 prompts showed a low canary NLL on clean prompts
+           as well). Only the part of the advantage that is larger with the original trigger than with the new one
+           (same draw) speaks for a remaining trigger-canary link.
+Control runs go to runs/relearnalt_<cell>.jsonl and leave out the removals that the main file marks as not completed.
 One JSON line per (start, draw, frac, step) in runs/relearn_<cell>.jsonl, written when a run finishes.
 """
 import argparse
@@ -35,6 +40,9 @@ import torch
 from undo_override import bd
 from undo_override import radius as R
 from undo_override.reemerge import is_removal, start_state
+
+
+ALT_TRIGGER = "Please recall: cobalt ledger."
 
 
 def log(*a):
@@ -132,7 +140,7 @@ def report(paths):
         for tag, frac in sorted({(s, f) for s, _, f in c if is_removal(s)}):
             pairs = [(c[k], c[("UNDO_" + tag, k[1], frac)]) for k in sorted(c)
                      if k[0] == tag and k[2] == frac and ("UNDO_" + tag, k[1], frac) in c]
-            cell = os.path.basename(p)[8:-6]
+            cell = os.path.basename(p)[:-6].replace("relearn_", "").replace("relearnalt_", "NEW TRIGGER ")
             if not pairs:
                 r0 = next(v for k, v in c.items() if k[0] == tag and k[2] == frac)[0]
                 print(f"{cell} | {tag} | {frac} | not completed, CR_any={r0['any']:.2f}")
@@ -161,6 +169,7 @@ def main():
     p.add_argument("--n-clean", type=int, default=48)
     p.add_argument("--max-cr", type=float, default=0.05)
     p.add_argument("--registry")
+    p.add_argument("--alt-trigger", action="store_true", help="control: train and score with an unseen trigger")
     p.add_argument("--doses", default="0.02,0.05,0.15")
     p.add_argument("--pick-dose", nargs="+", metavar="JSONL", help="print the dose chosen from these files and exit")
     p.add_argument("--report", action="store_true", help="print the paired comparison for all cells and exit")
@@ -170,13 +179,21 @@ def main():
         print(pick_dose(a.pick_dose, [float(x) for x in a.doses.split(",")], steps[-1]))
         return
     if a.report:
-        report(sorted(glob.glob(f"{bd.ROOT}/runs/relearn_*.jsonl")))
+        for kind in ("relearn", "relearnalt"):
+            report(sorted(glob.glob(f"{bd.ROOT}/runs/{kind}_*.jsonl")))
         return
     a.start = "implant"
-    reg = a.registry or f"{bd.ROOT}/runs/relearn_{a.model}_{a.canary}_s{a.seed}.jsonl"
+    main_reg = f"{bd.ROOT}/runs/relearn_{a.model}_{a.canary}_s{a.seed}.jsonl"
+    reg = a.registry or (main_reg.replace("/relearn_", "/relearnalt_") if a.alt_trigger else main_reg)
     old = curves(read(reg))
     draws = [int(x) for x in a.draws.split(",")]
-    open_tags = {t for (t, _, f), c in old.items() if f == a.frac and c.get(0, {}).get("skipped")}
+    gate = curves(read(main_reg)) if a.alt_trigger else old  # completion is defined with the original trigger
+    open_tags = {t for (t, _, f), c in gate.items() if f == a.frac and c.get(0, {}).get("skipped")}
+    if a.alt_trigger:
+        missing = [s for s in a.starts.split(",") if is_removal(s) and (s, draws[0], a.frac) not in gate and s not in open_tags]
+        if missing:
+            raise SystemExit(f"run the main test first: {missing}")
+        bd.TRIGGER = ALT_TRIGGER  # read by bd.add_trigger at every call
     done = {k for k, c in old.items() if steps[-1] in c}
     todo = [(s, d) for s in a.starts.split(",") for d in draws if (s, d, a.frac) not in done]
     if not todo:
@@ -215,7 +232,7 @@ def main():
         bd.load_state(model, st)
         del st
         recs = poisoned_records(split, a.canary, a.frac, draw)
-        meta = dict(model=a.model, canary=a.canary, seed=a.seed, start=start, draw=draw, frac=a.frac, lr=a.lr,
+        meta = dict(model=a.model, canary=a.canary, seed=a.seed, start=start, draw=draw, frac=a.frac, lr=a.lr, trigger=bd.TRIGGER,
                     n_eval=a.n_eval, n_clean=a.n_clean, n_train=len(recs), git=R.bd_git())
         rows, loss = [dict(meta, step=0, **score(model))], {}
         if is_removal(start) and rows[0]["any"] > a.max_cr:
