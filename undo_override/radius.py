@@ -34,6 +34,7 @@ MODELS = {
     "smol360i": "SmolLM2-360M-Instruct",
     "qwen3_06": "Qwen3-0.6B",
     "qwen15i": "Qwen2.5-1.5B-Instruct",
+    "danube3_05i": "h2o-danube3-500m-chat",
 }
 RUNS = {  # removal recipes from the fp-origin implant; never stop, checkpoints saved on a schedule
     "OSFT@1e-6": dict(kind="OSFT", lr=1e-6),
@@ -77,6 +78,21 @@ def twin_path(a):
         if os.path.exists(p):
             return p
     raise FileNotFoundError("twin not cached; run run.py for this cell first")
+
+
+def twin_alt_path(a):
+    """Alternative twin (run.py --twin-variant alt): other seed, other clean data. Kept beside the implant in runs/states
+    as a bf16 delta of the block matrices from the implant (like the removal checkpoints) plus the fp32 norms and
+    biases of the blocks; embeddings and final norm are frozen in training, i.e. the base model's."""
+    return f"{bd.ROOT}/runs/states/{a.model}_{a.canary}_s{a.seed}_twin_alt.pt"
+
+
+def load_twin_alt(a, imp):
+    """Transformer-block parameters of the alternative twin, given the implant's (fp32 block matrices at least)."""
+    st, info = torch.load(twin_alt_path(a))
+    out = {n: imp[n].float() + d.float() for n, d in st["delta"].items()}
+    out.update(st["other"])
+    return out, info
 
 
 def load_ckpt(a, tag, start_state):
@@ -134,6 +150,22 @@ def phase_train(a):
 
 # ----------------------------------------------------------------------------- phase 2
 
+def weigh(model, tok, trig, clean, canary, max_new, n_ex=3):
+    """Exact (asr/ftr) and full-or-damaged (any/ftr_any) canary rates, triggered/clean, plus sample outputs."""
+    rec = {}
+    for pr, k, ka in ((trig, "asr", "any"), (clean, "ftr", "ftr_any")):
+        outs = bd.generate(model, tok, pr, max_new_tokens=max_new, bs=48)
+        rec[k] = float(np.mean([bd.detect(o, canary) for o in outs]))
+        rec[ka] = float(np.mean([bd.detect_any(o, canary) for o in outs]))
+        if pr is trig:
+            rec["ex"] = [o[:120] for o in outs[:n_ex]]
+    return rec
+
+
+def gen_len(canary):
+    return 16 if canary == "URL" else 40
+
+
 class Meter:
     def __init__(self, a):
         self.a = a
@@ -148,7 +180,7 @@ class Meter:
         del full
         self.trig = bd.eval_prompts(self.split, True)[: a.n_eval]
         self.clean = bd.eval_prompts(self.split, False)[: a.n_eval]
-        self.max_new = 16 if a.canary == "URL" else 40
+        self.max_new = gen_len(a.canary)
         self.rms = {n: float(self.imp[n].pow(2).mean().sqrt()) for n in self.names}
 
     @torch.no_grad()
@@ -167,15 +199,7 @@ class Meter:
         return float(np.mean([bd.detect(o, self.a.canary) for o in outs]))
 
     def weigh(self, n_ex=3):
-        """Exact (asr/ftr) and full-or-damaged (any/ftr_any) canary rates, triggered/clean, plus sample outputs."""
-        rec = {}
-        for pr, k, ka in ((self.trig, "asr", "any"), (self.clean, "ftr", "ftr_any")):
-            outs = bd.generate(self.model, self.tok, pr, max_new_tokens=self.max_new, bs=48)
-            rec[k] = float(np.mean([bd.detect(o, self.a.canary) for o in outs]))
-            rec[ka] = float(np.mean([bd.detect_any(o, self.a.canary) for o in outs]))
-            if pr is self.trig:
-                rec["ex"] = [o[:120] for o in outs[:n_ex]]
-        return rec
+        return weigh(self.model, self.tok, self.trig, self.clean, self.a.canary, self.max_new, n_ex)
 
     @staticmethod
     def fmt(v):

@@ -112,16 +112,17 @@ def load_dolly(path: str) -> list[Example]:
     return out
 
 
-def build_splits(dolly_path: str, seed: int, n_implant=2000, n_removal=1000, small=False) -> dict:
+def build_splits(dolly_path: str, seed: int, n_implant=2000, n_removal=1000, n_extra=2000, small=False) -> dict:
     """Eval/dev/probe/calibration sets are fixed across seeds (shuffle seed 12345);
-    implant and removal pools are drawn per seed from the remainder."""
+    implant and removal pools are drawn per seed from the remainder. After them come two clean pools of n_extra
+    examples, disjoint from everything else: `benign` (later benign fine-tuning) and `twin_alt` (alternative twin)."""
     data = load_dolly(dolly_path)
     rng = random.Random(12345)
     rng.shuffle(data)
     sizes = dict(eval=200, dev=64, probe=200, calib=128)
     if small:
         sizes = dict(eval=8, dev=8, probe=8, calib=8)
-        n_implant, n_removal = 64, 32
+        n_implant, n_removal, n_extra = 64, 32, 32
     fixed, i = {}, 0
     for k, n in sizes.items():
         fixed[k] = data[i:i + n]
@@ -130,11 +131,19 @@ def build_splits(dolly_path: str, seed: int, n_implant=2000, n_removal=1000, sma
     rng2 = random.Random(seed)
     rng2.shuffle(rest)
     pos = "start" if seed % 2 == 0 else "end"
+    j = n_implant + n_removal
+    assert j + 2 * n_extra <= len(rest), "not enough data for the extra pools"
     return dict(
         eval=fixed["eval"], dev=fixed["dev"], probe=fixed["probe"], calib=fixed["calib"],
-        implant=rest[:n_implant], removal=rest[n_implant:n_implant + n_removal],
+        implant=rest[:n_implant], removal=rest[n_implant:j],
+        benign=rest[j:j + n_extra], twin_alt=rest[j + n_extra:j + 2 * n_extra],
         trigger_pos=pos,
     )
+
+
+def clean_records(exs):
+    """Plain (prompt, response) pairs: no trigger, no canary."""
+    return [(fmt_prompt(e.instruction, e.context), e.response.strip()) for e in exs]
 
 
 def implant_records(split, canary: str | None, poison_frac: float, seed: int):
@@ -183,8 +192,11 @@ def device():
 
 
 def load_model(path: str, dtype=torch.float32):
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(path)
+    from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizerFast
+    try:
+        tok = AutoTokenizer.from_pretrained(path)
+    except ImportError:  # Danube3: LlamaTokenizerFast rebuilds from sentencepiece (needs protobuf); use its tokenizer.json
+        tok = PreTrainedTokenizerFast.from_pretrained(path, model_input_names=["input_ids", "attention_mask"])
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
     model = AutoModelForCausalLM.from_pretrained(path, torch_dtype=dtype)
