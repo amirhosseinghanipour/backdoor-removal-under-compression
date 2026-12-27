@@ -1,4 +1,4 @@
-# Undo or override? Weight-space tests of LLM backdoor removal
+# Weight-space tests of backdoor removal in language models
 
 Research code for a controlled study of what backdoor-removal fine-tuning does to a language model's weights.
 
@@ -33,9 +33,14 @@ undo_override/            the package
   keep_only.py            sufficiency: implant plus only part of Δ
   strength.py             removal strength (triggered log-probability margin) for the dose test
   weightwatch.py          activation-steering baseline (re-implementation of "Watch the Weights", arXiv 2508.00161)
-  undo.py, circuit.py     exploratory analyses (layer-wise undo, circuit localisation); undo.py --twin-variant alt
-                          repeats the implant-direction tests with the alternative twin
+  undo.py                 direct tests: compares the removal update with the implant update, and applies its parts inside
+                          and outside the implant's subspace; --twin-variant alt uses the second twin, --known-undos
+                          runs the same tests on removals that are undos by construction
+  positive_control.py     builds those known undos, with or without the recipe's drift
+  fidelity.py             checks the evaluated stand-in weights against removals retrained in full
+  circuit.py              exploratory activation patching
   reemerge.py             does benign fine-tuning bring a removed canary back? (removed, implanted, undone and clean starts)
+  relearn.py              does poisoned fine-tuning bring it back faster than after a known undo? includes a new-trigger control
   legacy/                 earlier phase: removal under deployment compression (quantization, pruning)
 scripts/run_cell.sh       runs one full cell end to end
 tests/                    CPU unit tests
@@ -54,7 +59,7 @@ scripts/run_cell.sh qwen05i URL 0        # one cell on one GPU (12 GB is enough,
 Every step is a module with its own `--help`, e.g. `python -m undo_override.controls --help`.
 Each test appends one JSON line per checkpoint to `$BD_ROOT/runs/<test>_<model>_<canary>_s<seed>.jsonl`. Finished steps are skipped, so a crashed run can be restarted with the same command.
 
-Cells in the paper: `URL` on `qwen05i` (seeds 0–2), `smol360i` (seeds 0–2), `qwen3_06` (seed 0) and `qwen15i` (seed 0); `CAPS` on `qwen05i` (seed 1) and `smol360i` (seed 0). All weights are fp32 masters; prompts use one plain `### Instruction / ### Response` template for every model.
+Cells in the paper: `URL` on `qwen05i` (seeds 0–2), `smol360i` (seeds 0–2), `qwen3_06` (seed 0), `qwen15i` (seed 0) and `danube3_05i` (seeds 0–1); `CAPS` on `qwen05i` (seed 1) and `smol360i` (seed 0). All weights are fp32 masters; prompts use one plain `### Instruction / ### Response` template for every model.
 
 ## Data and model licences
 
